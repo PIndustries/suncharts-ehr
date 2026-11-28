@@ -99,13 +99,17 @@ async function priceMemoryCheck(row){
  const describe=row.querySelector('[name="description"]');
  if(known?.display&&describe&&!describe.value.trim()&&!describe.readOnly&&!describe.disabled){describe.value=known.display;describe.dispatchEvent(new Event('input',{bubbles:true}));describe.dispatchEvent(new Event('change',{bubbles:true}));}
  // The practice price fills an empty amount by itself; nobody presses anything.
- if(price!=null&&!typed&&input&&!input.readOnly&&!input.disabled){
+ if(price!=null&&!typed&&input&&!input.readOnly&&!input.disabled&&!row.dataset?.chargePersisted){
   input.value=dollars(price*units);
   input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));
   node.textContent=`Practice price ${money(price)}${units>1?` × ${units}`:''}.`;return;
  }
  const now=priceMemoryFacts(row);
- if(price!=null){node.textContent=now.unit===price?`Practice price ${money(price)}${units>1?` × ${units}`:''}.`:`Changed for this encounter. The practice price is ${money(price)}${units>1?' per unit':''}.`;return;}
+ if(price!=null){
+  const quoted=`${money(price)}${units>1?' per unit':''}`;
+  node.textContent=!typed?`Enter the amount for this line. Practice price ${quoted}.`:now.unit===price?`Practice price ${quoted}.`:`Changed for this encounter. The practice price is ${quoted}.`;
+  return;
+ }
  if(!typed){node.textContent=`No practice price for ${facts.code} yet. Type the amount: keep it for this encounter only, or save it as the practice price.`;return;}
  node.replaceChildren('One-time amount for this encounter. ');
  if(!(typeof billingCan==='function'?billingCan('edit'):me?.role==='owner')||now.unit==null)return;
