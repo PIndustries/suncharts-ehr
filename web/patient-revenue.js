@@ -3302,7 +3302,7 @@ function encounterStepsSync(){
   const posted=s.account?.status==='posted';
   const patientDue=showing&&billingAllowed&&canCollect?(posted?s.patient.owes_now_cents:s.patient.copay_due_cents):0;
   const showBalances=showing&&billingAllowed&&model.signed;
-  const claimText=showBalances&&showClaim?visitBillingStatus(s,visitBillingStateContext()).headline:'';
+  const claimText=showBalances&&showClaim?visitBillingStatus(s).headline:'';
   const paymentText=showBalances?body(three).querySelector('[data-payment-summary]')?.textContent||'Checking balance…':'';
   encounterNextSync(page,guide,next,patientDue,posted,{claimText,paymentText});
   encounterStepsWatchScroll(page,showing);

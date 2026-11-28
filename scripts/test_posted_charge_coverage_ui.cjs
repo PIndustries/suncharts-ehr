@@ -16,7 +16,7 @@ const path=`/api/v1/patients/${patient}/billing/accounts/${account.id}/coverage`
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
 function fixture({blocked='',version=account.version,readOnly=false,conflict=false,interrupted=false,draftFailure=false,deliberate=false,canPrepare=true,missingPayer=false,role='owner'}={}){
- const dom=new JSDOM('<main id="visit-page-host"><div id="guide"><button data-encounter-next></button><button data-encounter-early-payment></button></div><div id="payment"></div><div id="encounter-revenue"><div id="visit-billing-collect" hidden></div></div></main>',{runScripts:'outside-only',url:'http://127.0.0.1'});
+ const dom=new JSDOM('<main id="visit-page-host"><div id="guide"><div data-guide-claim><div><span data-guide-claim-text></span></div><button data-encounter-next></button></div><div data-guide-payment><div><span data-guide-payment-text></span></div><button data-encounter-early-payment></button></div></div><div id="payment"></div><div id="encounter-revenue"><div id="visit-billing-collect" hidden></div></div></main>',{runScripts:'outside-only',url:'http://127.0.0.1'});
  const w=dom.window,d=w.document,calls=[],notices=[];
  const appointment={id:'synthetic-appointment',patient_id:patient,status:'checked_in'};
  const linkedVisit={...visit,appointment_id:appointment.id};
