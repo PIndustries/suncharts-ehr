@@ -219,6 +219,24 @@ const waitFor=async test=>{
  assert.equal(rowReason(74).textContent,'Remittance adjustment CO-16');
  assert.equal(rowReason(75),null);
  assert(!reasons.paths().some(path=>path.startsWith(claimsBase+'/')),'reasons are already in the worklist response');
+ const filter=(name,value)=>{
+  const select=reasons.$q(`[data-claim-filter="${name}"]`);
+  select.value=value;
+  select.dispatchEvent(new reasons.ctx.Event('change',{bubbles:true}));
+ };
+ filter('reason','enrollment');hasIds(reasons,'claim',[71]);
+ filter('owner','coding');hasIds(reasons,'claim',[]);
+ filter('reason','');hasIds(reasons,'claim',[61]);
+ filter('owner','');filter('reason','returned');
+ assert.deepEqual(Array.from(reasons.ctx.document.querySelectorAll('[data-claim-worklist] tbody [data-claim-open]'),button=>button.dataset.claimOpen).sort(),[id(72),id(73)].sort());
+ const firstReturn=reasons.$q('[data-claim-worklist] tbody [data-claim-open]');
+ const firstId=firstReturn.dataset.claimOpen;
+ await reasons.click(`[data-claim-worklist] [data-claim-open="${firstId}"]`);
+ const next=reasons.$q('[data-next-worklist-claim]');
+ assert.equal(next.hidden,false,'next claim stays in the filtered queue');
+ await reasons.click('[data-next-worklist-claim]');
+ assert.notEqual(reasons.ctx.claimCurrent.id,firstId);
+ assert.equal(reasons.$q('[data-claim-filter="reason"]').value,'returned');
  console.log('PASS compact return, hold and remittance reasons without extra requests or unescaped messages');
  const zip=claim(62,'draft',{service_date:'2026-11-21',status_at:'2026-11-27T09:00:00Z',snapshot:{account:{content:{visit_id:id(462)}}},worklist_issue:{field:'subscriber_address',part:'postal_code',message:'Policyholder ZIP code is missing'}});
  const unconfirmed=claim(63,'ready',{claim_handoff:{delivery_status:'unknown',outcome:'waiting',attempt_at:'2026-11-26T12:00:00Z'},snapshot:{account:{content:{visit_id:id(463)}}}});

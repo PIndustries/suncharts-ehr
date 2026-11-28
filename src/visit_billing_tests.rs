@@ -3977,6 +3977,70 @@ async fn returned_claim_keeps_pending_insurance_and_disallows_denial_resolution(
 }
 
 #[tokio::test]
+async fn returned_claim_without_visible_reference_retains_payer_acceptance() {
+    let f = setup().await;
+    f.directory(true).await;
+    let (p, _, visit) = f.visit(true).await;
+    let (_, policy) = f
+        .coverage(p, "primary", "SYN-RETURNED-ACCEPTED", None)
+        .await;
+    let posted = f
+        .post(p, &f.charges(p, visit, Some(id(&policy)), 10000).await)
+        .await;
+    let account = id(&posted);
+    let claim = f.sent_claim(p, account).await;
+    let claim_id = id(&claim);
+    let path = format!("/api/v1/billing/claims/{claim_id}/actions");
+    let accepted = f.ok("POST", &path, json!({"action":"record_acceptance","reference":"SYN-ACCEPTED","payer_control_number":"SYN-PAYER-NUMBER","event_date":"2026-10-26","reason":"Synthetic payer acceptance"}), Some(version(&claim))).await;
+    f.ok("POST", &path, json!({"action":"record_rejection","reference":"SYN-RETURN","event_date":"2026-10-27","reason":"Synthetic return after acceptance"}), Some(version(&accepted))).await;
+
+    // Simulate a current clearinghouse record whose payer claim reference is unavailable.
+    // The conserved acceptance revision is still evidence for the existing submission.
+    sqlx::query("UPDATE ehr_claims SET payer_control_number='' WHERE tenant_id=$1 AND id=$2")
+        .bind(f.owner.tenant_id)
+        .bind(claim_id)
+        .execute(&f.db)
+        .await
+        .unwrap();
+    let summary = f.summary(&f.owner, p, visit).await;
+    assert_eq!(summary["claim"]["payer_acceptance_recorded"], true);
+    let list = f
+        .ok("GET", "/api/v1/billing/claims", Value::Null, None)
+        .await;
+    assert_eq!(list["items"][0]["id"], json!(claim_id));
+    assert_eq!(list["items"][0]["payer_acceptance_recorded"], true);
+    let detail = f
+        .ok(
+            "GET",
+            &format!("/api/v1/billing/claims/{claim_id}"),
+            Value::Null,
+            None,
+        )
+        .await;
+    assert_eq!(detail["resend"]["needs_payer_reference"], true);
+    assert!(detail["resend"]["frequency_code"].is_null());
+    let (status, result) = f.call(
+        &f.owner,
+        "POST",
+        &format!("/api/v1/patients/{p}/billing/accounts/{account}/claims"),
+        json!({"request_id":Uuid::new_v4(),"frequency":"original","parent_id":claim_id,"content":claim["content"],"reason":"Synthetic original resend attempt"}),
+        Some(version(&summary["account"])),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert!(
+        result
+            .to_string()
+            .contains("find the payer claim reference"),
+        "{result}"
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM ehr_claims WHERE tenant_id=$1")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
 async fn dead_ends_denial_writeoff_and_patient_balance_are_attributed_and_idempotent() {
     let f = setup().await;
     f.directory(true).await;

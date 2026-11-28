@@ -273,7 +273,7 @@ for(const action of ['postVisitChargesFromCard','prepareVisitClaim','openVisitSt
 }
 assert.match(revenueSource,/finally\{state\.pending=null;render\(\);/,'and the reload is drawn whether the read succeeds or not');
 const claimsSource=fs.readFileSync('web/claims.js','utf8'),overviewSource=fs.readFileSync('web/billing-overview.js','utf8');
-assert.match(claimsSource,/function claimStatusLabel\(claim\)\{[\s\S]*?if\(typeof visitBillingClaimState==='function'\)return visitBillingClaimState\(claim\)/);assert.match(overviewSource,/visitBillingStateName\(row\.billing_state\)/);
+assert.match(claimsSource,/function claimStatusLabel\(claim,detail=\{\}\)\{[\s\S]*?if\(typeof visitBillingClaimState==='function'\)return visitBillingClaimState\(claim,detail\)/);assert.match(overviewSource,/visitBillingStateName\(row\.billing_state\)/);
 // No hard-coded colours anywhere in the card's styles or markup.
 const css=fs.readFileSync('web/visit-billing.css','utf8');assert.doesNotMatch(css,/#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|[:\s](white|black|red|green|blue|gray|grey|orange|yellow)[;}\s]/);assert.match(css,/var\(--line\)/);
 assert.doesNotMatch(fs.readFileSync('web/visit-billing.js','utf8'),/style="|#[0-9a-fA-F]{6}\b|rgb\(/);
