@@ -135,7 +135,7 @@ const waitFor=async test=>{
  assert.match(f.$q(`[data-era-open="${id(35)}"]`).closest('tr').textContent,/Status unavailable/);
  f.choose('all');hasIds(f,'claim',[1,2,3,4,5,6,7,8,9,10,11,12]);
  assert.match(f.$q(`[data-claim-open="${id(7)}"]`).closest('tr').textContent,/Payment posted/);
- assert.match(f.$q(`[data-claim-open="${id(8)}"]`).closest('tr').textContent,/Insurer answered/);
+ assert.match(f.$q(`[data-claim-open="${id(8)}"]`).closest('tr').textContent,/Payer response received/);
  assert.match(f.$q(`[data-claim-open="${id(11)}"]`).closest('tr').textContent,/Claim status unavailable/);
  f.choose('void');hasIds(f,'claim',[10]);
  assert.equal(f.calls.length,queries,'stage changes only filter the returned records');

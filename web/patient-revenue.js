@@ -2993,7 +2993,8 @@ function encounterInsurerPayment(s,model){
  }
  if(insurance.status==='answered'&&model.paid)return 'Insurer response posted';
  if(s.state==='insurance_outside')return 'Insurer billed outside SunCharts';
- return model.sent?'Insurer payment pending':'Insurer payment pending claim submission';
+ if(['draft','ready'].includes(s.claim?.status))return 'Insurer payment pending claim submission';
+ return insurance.status==='received'||insurance.status==='waiting'||model.sent?'Insurer payment pending':'Insurer payment pending claim submission';
 }
 function encounterNextAction(page,summary,model,codesDraft){
  const button=selector=>[...page.querySelectorAll(selector)].find(node=>!node.closest('[hidden],dialog:not([open])'));
@@ -3260,7 +3261,7 @@ function encounterStepsSync(){
   const missingNote=typeof noteMissingForSign==='function'&&noteMissingForSign(documentation.querySelector('#note-form')).length;
   const needsCodes=billingAllowed&&['sign_visit','add_charges','post_charges'].includes(s.state)&&!codesReady;
   const claimNeedsAction=['claim_cancelled','claimmd_correction','claim_rejected','correct_claim','denied'].includes(s.state);
-  const done={1:model.signed,codes:codesReady,claim:model.sent&&!claimNeedsAction,2:model.paid};
+  const done={1:model.signed,codes:codesReady,claim:s.claim?.status==='adjudicated'&&!claimNeedsAction&&s.state!=='post_response',2:model.paid};
   const currentStep=!billingAllowed?'1':!model.signed&&missingNote?'1':needsCodes?'codes':!model.signed?'1':
    showClaim&&(!model.sent||claimNeedsAction)&&s.state!=='post_response'?'claim':model.selfPay&&paymentLocked?'codes':'2';
   const noteFooter=documentation.querySelector('#note-form [data-note-actions]');

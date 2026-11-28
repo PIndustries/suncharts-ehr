@@ -87,8 +87,12 @@ function claimWorkGroup(c){
   if(['queued','waiting','delivered','recorded_externally'].includes(handoff?.outcome))return 'wait';
   return c.worklist_issue?'fix':'send';
  }
- if(['submitted','accepted'].includes(c.status))return 'wait';
+ if(['submitted','accepted'].includes(c.status)||c.status==='adjudicated'&&c.remittance_posted===false)return 'wait';
  return '';
+}
+function claimActiveWorklistRows(rows){
+ const families=claimWorklistLineages(rows);
+ return rows.filter(row=>families.get(row.id)?.active.id===row.id);
 }
 function claimMatchesStatusFilter(c,filter=claimStatusFilter){
  const group=claimWorkGroup(c);
@@ -145,8 +149,8 @@ function claimWorklistAction(c,group){
   }
   return action('Review clearinghouse hold','Held by Claim.MD');
  }
- if(c.payer_denied===true)return action('Review denial','Denied by insurer');
- if(c.status==='rejected')return action('Review return','Claim returned');
+ if(c.payer_denied===true)return action('Review denial',claimStatusLabel(c));
+ if(c.status==='rejected')return action(typeof rejectedAcceptanceNeedsReference==='function'&&rejectedAcceptanceNeedsReference(c)?'Review payer reference':'Review return',claimStatusLabel(c));
  if(group==='delivery')return action('Check delivery','Delivery unconfirmed',{kind:'delivery'});
  if(group==='fix'&&c.worklist_issue){
   const issue=c.worklist_issue;
@@ -157,12 +161,9 @@ function claimWorklistAction(c,group){
   return action('Fix claim details',claimMissingPlain(claimMissingIssueText(issue)),input?{kind:'missing',field:input}:null);
  }
  if(group==='fix')return action('Review delivery','Delivery needs review');
- if(group==='send')return action('Review & send',c.status==='ready'?'Ready for review':'Claim draft prepared',{kind:'send'});
+ if(group==='send')return action('Review & send',claimStatusLabel(c),{kind:'send'});
  if(group==='wait'){
-  let status=claimStatusLabel(c);
-  if(claimMdOnlyAcknowledged(c,c))status='Claim.MD received';
-  else if(c.status!=='accepted'&&c.claim_handoff?.outcome==='queued')status='Sending to clearinghouse';
-  return action('View activity',status);
+  return action('View activity',claimStatusLabel(c));
  }
  if(c.status==='void')return action('Review cancellation','Claim canceled');
  return action('Open claim',claimStatusLabel(c)||'Claim status unavailable');
@@ -201,16 +202,53 @@ function claimRowMarkup(c,now=Date.now()){
  const testClaim=c.synthetic_test===true?' <span class="pill claim-test-label">Test claim</span>':'';
  return `<tr role="row" data-claim-list-id="${esc(c.id)}"><td role="cell" class="monitor-record"><b>${esc(c.patient_name)}</b><small class="claim-control">${encounter?`${encounter} · `:''}Claim ${esc(c.control_number||'Not assigned')}${c.frequency&&c.frequency!=='original'?` · ${esc(displayStatus(c.frequency))}`:''}${testClaim}</small>${summary?`<small>${summary}</small>`:''}</td><td role="cell" class="monitor-amount">${esc(amount)}</td><td role="cell" class="monitor-status"><span class="pill claim-status-${tone}">${esc(posted?'Payment posted':next.reason)}</span>${response?`<p class="claim-worklist-response" data-claim-response-reason>${esc(response)}</p>`:''}${waiting?`<small>${esc(waiting)}</small>`:''}</td><td role="cell" class="monitor-age">${claimWorklistAge(c,group,now)}</td><td role="cell" class="monitor-action">${claimWorklistButton(c,next)}</td></tr>`;
 }
-const claimWorklistSorts={waiting:['Longest waiting',c=>Date.parse(claimWorklistTime(c)||c.service_date||''),1],service_desc:['Newest service date',c=>c.service_date,-1],service_asc:['Oldest service date',c=>c.service_date,1],amount_desc:['Highest amount',c=>c.total_cents,-1],amount_asc:['Lowest amount',c=>c.total_cents,1]};
-const claimWorklistFilterFields=['search','payer','service_from','service_through','amount_min','amount_max'];
-const claimWorklistDefaultFilters={search:'',payer:'',service_from:'',service_through:'',amount_min:'',amount_max:'',sort:'waiting'};
+const claimWorklistSorts={
+ waiting:['Longest waiting',c=>Date.parse(claimWorklistTime(c)||c.service_date||''),1],
+ status_desc:['Most recent status',c=>Date.parse(claimWorklistTime(c)||''),-1],
+ service_desc:['Newest service date',c=>c.service_date,-1],
+ service_asc:['Oldest service date',c=>c.service_date,1],
+ amount_desc:['Highest amount',c=>c.total_cents,-1],
+ amount_asc:['Lowest amount',c=>c.total_cents,1]
+};
+const claimWorklistReasons={
+ missing:'Missing claim details',enrollment:'Submitter approval',held:'Clearinghouse hold',returned:'Returned claim',
+ denial:'Payer denial',delivery:'Check delivery',response:'Review insurer response',canceled:'Canceled claim',coverage:'Apply insurance'
+};
+const claimWorklistOwners={billing:'Billing',coding:'Coding',enrollment:'Enrollment',payer:'Payer',clearinghouse:'Claim.MD'};
+function claimWorklistTask(claim,group){
+ if(group==='history')return {reason:'',owner:''};
+ if(group==='coverage')return {reason:'coverage',owner:'billing'};
+ if(group==='resubmit')return {reason:'canceled',owner:'billing'};
+ if(group==='payment')return {reason:'response',owner:'billing'};
+ if(group==='delivery')return {reason:'delivery',owner:'billing'};
+ if(group==='wait')return {reason:'',owner:claim.claim_handoff?.outcome==='queued'?'clearinghouse':'payer'};
+ if(group==='fix'){
+  if(claimMdNeedsCorrection(claim,claim)){
+   const coding=/\bmodifier\b/i.test(claim.claimmd_position?.correction?.message||'');
+   return {reason:'held',owner:coding?'coding':'billing'};
+  }
+  if(claim.payer_denied===true)return {reason:'denial',owner:'billing'};
+  if(claim.status==='rejected'){
+   const approval=/code\s*496\b|submitter not approved/i.test(claim.worklist_return_reason||'');
+   return approval?{reason:'enrollment',owner:'enrollment'}:{reason:'returned',owner:'billing'};
+  }
+  return {reason:claim.worklist_issue?'missing':'delivery',owner:'billing'};
+ }
+ return {reason:'',owner:group==='send'?'billing':''};
+}
+const claimWorklistFilterFields=['search','payer','reason','owner','service_from','service_through','amount_min','amount_max'];
+const claimWorklistDefaultFilters={search:'',payer:'',reason:'',owner:'',service_from:'',service_through:'',amount_min:'',amount_max:'',sort:'waiting'};
 let claimWorklistFilters={...claimWorklistDefaultFilters};
-function claimWorklistMatch(c,filters=claimWorklistFilters){
+function claimWorklistMatch(c,filters=claimWorklistFilters,group){
  if((filters.payer&&c.payer_id!==filters.payer)||
     (filters.service_from&&(!c.service_date||c.service_date<filters.service_from))||
     (filters.service_through&&(!c.service_date||c.service_date>filters.service_through))||
     (filters.amount_min&&(!Number.isSafeInteger(c.total_cents)||c.total_cents<Math.round(Number(filters.amount_min)*100)))||
     (filters.amount_max&&(!Number.isSafeInteger(c.total_cents)||c.total_cents>Math.round(Number(filters.amount_max)*100))))return false;
+ if(filters.reason||filters.owner){
+  const task=claimWorklistTask(c,group||(claimWorklistSuperseded(c)?'history':claimWorkGroup(c)));
+  if(filters.reason&&task.reason!==filters.reason||filters.owner&&task.owner!==filters.owner)return false;
+ }
  if(!filters.search.trim())return true;
  const normalize=value=>String(value??'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
  const encounter=typeof encounterNumberLabel==='function'?encounterNumberLabel(c.encounter_number):'';
@@ -219,7 +257,7 @@ function claimWorklistMatch(c,filters=claimWorklistFilters){
  const search=normalize(filters.search),compact=searchable.replaceAll(' ','');
  return search.split(' ').filter(Boolean).every(term=>searchable.includes(term)||compact.includes(term));
 }
-function claimRowsMarkup(claims,now=Date.now(),sort=claimWorklistFilters.sort){
+function claimRowsSorted(claims,sort=claimWorklistFilters.sort){
  const [,order,direction]=claimWorklistSorts[sort]||claimWorklistSorts.waiting;
  const missing=value=>value==null||value===''||Number.isNaN(value);
  return claims.map(claim=>({claim,at:order(claim)}))
@@ -229,8 +267,12 @@ function claimRowsMarkup(claims,now=Date.now(),sort=claimWorklistFilters.sort){
    if(missing(b.at))return -1;
    return (typeof a.at==='number'?a.at-b.at:a.at.localeCompare(b.at))*direction;
   })
-  .map(({claim})=>claimRowMarkup(claim,now)).join('');
+  .map(({claim})=>claim);
 }
+function claimRowsMarkup(claims,now=Date.now(),sort=claimWorklistFilters.sort){
+ return claimRowsSorted(claims,sort).map(claim=>claimRowMarkup(claim,now)).join('');
+}
+function visibleClaimRows(){return claimRows.filter(c=>claimMatchesStatusFilter(c)&&claimWorklistMatch(c));}
 function claimEmptyRow(){return `<tr><td colspan="5" class="table-empty">${claimWorklistFilterFields.some(field=>claimWorklistFilters[field])?'No claims match these filters.':({action:'No claims need staff action.',send:'No claims to send.',fix:'No claims need correction.',wait:'No claims in flight.',history:'No claim history.'})[claimStatusFilter]||'No claims.'}</td></tr>`;}
 function coverageWorklistAction(row,queue){
  const payer=row.choices?.length===1?row.choices[0].payer_id:null;
@@ -255,7 +297,7 @@ function coverageWorklistStatus(queue){
  return queue.items.length?'':'No posted charges need this review.';
 }
 function claimCoverageMatches(queue){
- return (queue?.items||[]).filter(row=>(!claimWorklistFilters.payer||row.choices?.some(choice=>(choice.payer_id||choice.id)===claimWorklistFilters.payer))&&claimWorklistMatch(row,{...claimWorklistFilters,payer:''}));
+ return (queue?.items||[]).filter(row=>(!claimWorklistFilters.payer||row.choices?.some(choice=>(choice.payer_id||choice.id)===claimWorklistFilters.payer))&&claimWorklistMatch(row,{...claimWorklistFilters,payer:''},'coverage'));
 }
 function coverageWorklistRows(queue,rows=queue.items){
  const amount=value=>Number.isSafeInteger(value)?money(value):'Unavailable';
@@ -312,7 +354,7 @@ function claimWorkspaceMarkup(){
  syncClaimWorklistFilters(host);
  eraList.hidden=!payments;
  if(payments)paintClaimWorklistRows(eraList.querySelector('tbody'),eraRowsMarkup());
- else paintClaimWorklistRows(claimList.querySelector('tbody'),claimRowsMarkup(claimRows.filter(c=>claimMatchesStatusFilter(c)&&claimWorklistMatch(c)))||claimEmptyRow());
+ else paintClaimWorklistRows(claimList.querySelector('tbody'),claimRowsMarkup(visibleClaimRows())||claimEmptyRow());
  const actionView=claimStatusFilter==='action';
  const coverage=host.querySelector('[data-coverage-worklist]'),coverageQueue=claimViewContext?.coverageQueue;
  if(coverage){
@@ -338,6 +380,7 @@ function claimWorkspaceMarkup(){
  $('billing-all-claims').value=claimMonitorSelectedRecords.includes(claimStatusFilter)?claimStatusFilter:'';
  host.querySelector('[data-era-more]').hidden=!eraNext;
  host.querySelector('[data-era-next]').disabled=Boolean(claimViewContext?.loadingEraPage);
+ if(claimViewContext?.drawer)syncClaimWorklistDrawer(claimViewContext);
 }
 function setClaimMonitorFilter(status){
  claimStatusFilter=Object.hasOwn(claimMonitorStages,status)||claimMonitorSelectedRecords.includes(status)?status:'all';
@@ -662,12 +705,15 @@ const claimTransport=t=>{
  return `No clearinghouse is connected. ${artifact?'A claim file is ready to download and upload to your clearinghouse yourself.':'You can prepare a claim file (837P) and upload it to your clearinghouse yourself.'} Downloading a claim does not send it.`;
 };
 function claimWorklistFilterMarkup(){
+ const choices=values=>Object.entries(values).map(([key,label])=>`<option value="${key}">${label}</option>`).join('');
  const sort=Object.entries(claimWorklistSorts).map(([key,[name]])=>`<option value="${key}">${name}</option>`).join('');
  return `<div class="claim-worklist-refinement" data-claim-worklist-filters aria-label="Filter claims">
   <label class="claim-worklist-search">Find a claim<input type="search" data-claim-filter="search" maxlength="120" placeholder="Patient, encounter or claim number" autocomplete="off"></label>
   <label>Payer<select data-claim-filter="payer"><option value="">All payers</option></select></label>
   <label>Sort by<select data-claim-filter="sort">${sort}</select></label>
   <details class="claim-worklist-more"><summary>More filters</summary><div class="claim-worklist-ranges">
+   <label>Reason<select data-claim-filter="reason"><option value="">All reasons</option>${choices(claimWorklistReasons)}</select></label>
+   <label>Next step belongs to<select data-claim-filter="owner"><option value="">Everyone</option>${choices(claimWorklistOwners)}</select></label>
    <label>Service from<input type="date" data-claim-filter="service_from"></label>
    <label>Service through<input type="date" data-claim-filter="service_through"></label>
    <label>Minimum amount<input type="number" data-claim-filter="amount_min" min="0" max="100000000" step="0.01" inputmode="decimal"></label>
@@ -689,14 +735,15 @@ function eraRowsMarkup(){
  }).join('');
 }
 function claimWorklistPage(base,cursor){return cursor?`${base}?after=${encodeURIComponent(cursor)}`:base;}
-async function loadClaimWorklist(context,base=claimsBase){
+async function loadClaimPages(base,current){
  const list=await api(base);
- while(list.next_cursor&&claimContextCurrent(context)){
+ while(list.next_cursor&&current()){
   const page=await api(claimWorklistPage(base,list.next_cursor));
   list.items.push(...page.items);list.next_cursor=page.next_cursor;
  }
- if(claimContextCurrent(context))return list;
+ if(current())return list;
 }
+function loadClaimWorklist(context,base=claimsBase){return loadClaimPages(base,()=>claimContextCurrent(context));}
 function coverageNeedsActionAllowed(){return typeof workspaceResourceAllowed!=='function'||workspaceResourceAllowed('billing');}
 async function loadCoverageNeedsAction(context){
  if(!coverageNeedsActionAllowed())return null;
@@ -816,12 +863,13 @@ function claimHasPreparedSubmission(detail={}){return (detail.tracking?.submissi
 // Claim rows use the same state names as the encounter billing card.
 // Claim rows carry the Claim.MD position the list endpoint read for them, so a claim the
 // clearinghouse holds for correction is named as such in the list and not only once opened.
-function claimStatusLabel(claim){
+function claimStatusLabel(claim,detail={}){
  if(!claimRecordFilters.includes(claim.status))return 'Claim status unavailable';
- if(typeof visitBillingClaimState==='function')return visitBillingClaimState(claim);
+ if(typeof visitBillingClaimState==='function')return visitBillingClaimState(claim,detail);
  if(claimMdNeedsCorrection(claim,claim))return claimMdCorrectionWord;
  if(claimIsCrossover(claim)&&claim.status==='submitted')return 'Crossover response received';
- if(claimMdOnlyAcknowledged(claim,claim))return 'Received by the clearinghouse';
+ if(claimMdOnlyAcknowledged(claim,claim))return 'Claim.MD received';
+ if(claim.claim_handoff?.outcome==='queued')return 'Queued for Claim.MD';
  return displayStatus(claim.status);
 }
 function claimIsCrossover(claim){return Boolean(claim?.crossover_tracking_only===true||claim?.snapshot?.coordination_of_benefits?.crossover);}
@@ -842,6 +890,7 @@ function claimMdOnlyAcknowledged(claim,detail={}){
 }
 function claimPlainStatus(claim,detail={}){
  if(!claim)return '';
+ if(typeof visitBillingClaimState==='function')return visitBillingClaimState(claim,detail);
  if(claimIsCrossover(claim))return 'Secondary payer answered';
  const status=String(claim.status||'').trim().toLowerCase();
  if(status==='rejected'&&typeof visitBillingReturnTitle==='function')return visitBillingReturnTitle(claim);
@@ -1063,6 +1112,9 @@ async function beginClaimFix(claimId,field){
   }
   const account=claim.snapshot?.account;
   if(!account){notice('The charges for this claim could not be found. Refresh the claim and try again.');return;}
+  const detail=claimDetailCache(claim)||{};
+  const resend=claimResendPlan(claim,detail);
+  if(resend.kind==='review'){notice(resend.words,true);return;}
   const plan=claimFixPlan(claim,field);
   const withMissing=claimFixMissingPlan(plan);
   if(plan.open==='insurance'){
@@ -1324,6 +1376,20 @@ async function showClaim(id,{historyOnly=false,loadActivity=true}={}){
   if(typeof registerAutoRefresh==='function'){if(!context.historyOnly&&['submitted','accepted','adjudicated'].includes(claim.status)&&claimContextCurrent(context)&&context.kind==='worklist')registerClaimDetailAutoRefresh();else unregisterAutoRefresh('claim-status');}
  return d;
 }
+function syncClaimWorklistDrawer(context){
+ const dialog=context.drawer;
+ if(!dialog?.open)return;
+ const next=dialog.querySelector('[data-next-worklist-claim]');
+ if(!next)return;
+ const rows=claimRowsSorted(visibleClaimRows());
+ const at=rows.findIndex(row=>row.id===context.claim);
+ const target=at>=0?rows[at+1]:rows.find(row=>row.id!==context.claim);
+ next.hidden=!target||!context.claim;
+ if(!target)return;
+ next.onclick=()=>run(()=>openWorklistClaim(target.id,{
+  kind:claimStatusFilter==='history'||claimWorklistSuperseded(target)?'history':undefined
+ }));
+}
 async function openWorklistClaim(id,intent={},launcher){
  const context=claimContextSnapshot();requireClaimContext(context);
  if(context.kind!=='worklist')return showClaim(id,intent);
@@ -1331,6 +1397,11 @@ async function openWorklistClaim(id,intent={},launcher){
   const host=document.createElement('div');host.className='worklist-claim-detail';host.setAttribute('data-worklist-claim-detail','');
   const dialog=sheetOpen('Claim',host,{className:'chart-record-sheet signed-claim-dialog',label:true});
   dialog.dataset.worklistClaimDialog='';context.drawer=dialog;context.drawerHost=host;
+  const scrollOrigins=[$('tools'),document.querySelector?.('#app>main')].filter(Boolean)
+   .map(node=>[node,node.scrollTop]);
+  const next=document.createElement('button');next.type='button';next.className='text-button';
+  next.dataset.nextWorklistClaim='';next.textContent='Next claim';next.hidden=true;
+  dialog.querySelector('[data-sheet-close]')?.before(next);
   dialog.canCloseSheet=()=>{
    if(host.querySelector('#claimmd-submit-form')?.claimSubmitting)return false;
    if(context.heldEditor?.dirty()){void context.heldEditor.close().then(saved=>{if(saved)sheetClose(dialog);});return false;}
@@ -1342,7 +1413,12 @@ async function openWorklistClaim(id,intent={},launcher){
   };
   dialog.addEventListener('close',()=>{
    context.drawer=null;context.drawerHost=null;context.heldEditor=null;context.historyOnly=false;context.detailRequest=null;
-   if(claimContextCurrent(context)){launcher?.focus({preventScroll:true});void claimsAutoRefreshLoad().catch(()=>{});}
+   if(claimContextCurrent(context)){
+    for(const [node,position] of scrollOrigins)node.scrollTop=position;
+    const opener=launcher?.isConnected?launcher:$('claims-tool')?.querySelector('[data-claim-filter="search"]');
+    opener?.focus({preventScroll:true});
+    void claimsAutoRefreshLoad().catch(()=>{});
+   }
   },{once:true});
   dialog.addEventListener('click',event=>{
    const held=event.target.closest('[data-worklist-held-fix]');
@@ -1357,7 +1433,9 @@ async function openWorklistClaim(id,intent={},launcher){
  captureClaimDraft();
  const direct=['send','missing','correction'].includes(intent.kind);
  const detail=await showClaim(id,{historyOnly:intent.kind==='history',loadActivity:!direct});
- if(!detail||!claimContextCurrent(context)||context.claim!==id||context.historyOnly)return;
+ if(!detail||!claimContextCurrent(context)||context.claim!==id)return;
+ syncClaimWorklistDrawer(context);
+ if(context.historyOnly)return;
  if(intent.kind==='correction')await openWorklistHeldFix(context,{index:intent.line,code:intent.procedure});
  if(intent.kind==='send'&&billingWrite())await openClaimMdSubmissionReview(id,{releaseDraft:true,expectedVersion:detail.claim.version});
  if(intent.kind==='missing'&&billingWrite()){
@@ -1959,7 +2037,7 @@ document.addEventListener('click',event=>{
  if(cancel){event.preventDefault();const form=$('claim-quick-fix');if(form?.claimInlineSave){captureClaimDraft(form);form.hidden=true;return;}sheetClose(form?.claimSheet||form?.closest('dialog'));}
 });
 // The claim's details as tabs rather than one long drop-down: Progress, Claim details, Insurance,
-// History and the rest, one shown at a time. The tab last used is remembered.
+// History and the rest, one shown at a time. A different attempt starts on its current progress.
 const claimTabNames={'Claim progress':'Progress','Clearinghouse activity':'Clearinghouse','The insurer and clearinghouse wording':'Responses','Other options for this claim':'More','Record something done outside SunCharts':'Done outside SunCharts','Provider, insurance and diagnosis details':'Claim details','The insurance on this claim':'Insurance','Claim history':'History','What happened':'What happened'};
 const claimTabOrder=['Progress','Responses','Claim details','Insurance','History','Clearinghouse','What happened','Done outside SunCharts','More'];
 // The progress bar sits under the claim's name, not in a box of its own further down.
@@ -1986,13 +2064,14 @@ function claimDetailTabs(host){
  for(const item of [...panels.children].sort((a,b)=>rank(a.dataset.claimTab)-rank(b.dataset.claimTab)))panels.append(item);
  bar.replaceChildren();
  for(const item of panels.children)bar.insertAdjacentHTML('beforeend',`<button type="button" role="tab" data-claim-tab-key="${esc(item.dataset.claimTab)}">${esc(item.dataset.claimTab)}</button>`);
- let remembered='';try{remembered=localStorage.getItem('suncharts.claimTab')||'';}catch{}
+ const remembered=box.dataset.selectedClaimTab;
  const names=[...panels.children].map(item=>item.dataset.claimTab);
- claimTabSet(box,names.includes(remembered)?remembered:names.includes('Progress')?'Progress':names[0],false);
+ const initial=claimViewContext?.historyOnly&&names.includes('History')?'History':names.includes('Progress')?'Progress':names[0];
+ claimTabSet(box,names.includes(remembered)?remembered:initial);
 }
-function claimTabSet(box,name,remember=true){
+function claimTabSet(box,name){
  for(const item of box.querySelectorAll('.claim-tabs-panels>[data-claim-tab]'))item.hidden=item.dataset.claimTab!==name;
  for(const button of box.querySelectorAll('[data-claim-tab-key]')){const on=button.dataset.claimTabKey===name;button.classList.toggle('active',on);button.setAttribute('aria-selected',String(on));}
- if(remember)try{localStorage.setItem('suncharts.claimTab',name);}catch{}
+ box.dataset.selectedClaimTab=name;
 }
 document.addEventListener('click',event=>{const tab=event.target?.closest?.('[data-claim-tab-key]');if(!tab)return;event.preventDefault();claimTabSet(tab.closest('.claim-tabs'),tab.dataset.claimTabKey);});

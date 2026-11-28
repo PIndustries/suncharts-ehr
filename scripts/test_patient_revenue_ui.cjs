@@ -58,7 +58,7 @@ ctx.workspace.billing.copays=[{...receipt,amount_cents:5000,allocated_cents:2500
  const claim={id:'claim-current',status:'submitted'};
  const waiting=visitSummary({state:'waiting_insurer',waiting_on:'insurer',visit:{appointment_id:'appointment'},account:{id:'account-current',version:4},insurance:{status:'waiting',sent_on:'2026-10-25'},claim:{id:'claim-current',status:'submitted',sent_on:'2026-10-25'}});
  const pending=ctx.encounterRevenueStatusMarkup(posted,{summary:waiting});
- assert.match(pending,/Waiting on Synthetic Medicare PPO/);assert.match(pending,/Claim sent Oct 25, 2026\. Waiting for the payer’s decision\./);assert.match(pending,/Waiting on the insurer’s answer/,'sending a claim is never shown as payment');assert.match(pending,/data-revenue-claim="claim-current"/);assert.doesNotMatch(pending,/data-new-claim|data-revenue-invoice/);
+ assert.match(pending,/Waiting on insurer/);assert.match(pending,/Claim sent Oct 25, 2026\. Waiting for the payer’s decision\./);assert.match(pending,/Waiting on the insurer’s answer/,'sending a claim is never shown as payment');assert.match(pending,/data-revenue-claim="claim-current"/);assert.doesNotMatch(pending,/data-new-claim|data-revenue-invoice/);
  assert.doesNotMatch(ctx.encounterRevenueStatusMarkup(posted,{error:true}),/data-new-claim|data-visit-claim/);
  // One read-only request loads the encounter's billing; it never rebases the open chart or an unsaved draft.
  const originalLedger=ctx.workspace.billing.entries,originalAccounts=ctx.workspace.billing.accounts;node('encounter-billing-detail').innerHTML='UNSAVED CHARGE DRAFT';const calls=[];
@@ -66,7 +66,7 @@ ctx.workspace.billing.copays=[{...receipt,amount_cents:5000,allocated_cents:2500
  ctx.api=async(url,method='GET')=>{calls.push([url,method]);return answered;};
  await ctx.loadEncounterRevenueStatus(posted,true);
  assert.deepEqual(calls,[['/api/v1/patients/patient/billing/visit-summary?visit_id=visit','GET']],'one scoped read, nothing written');
- assert.match(node('encounter-revenue-status').innerHTML,/data-revenue-remittance="era-current"/);assert.match(node('encounter-revenue-status').innerHTML,/Synthetic Medicare PPO answered/);
+ assert.match(node('encounter-revenue-status').innerHTML,/data-revenue-remittance="era-current"/);assert.match(node('encounter-revenue-status').innerHTML,/Insurer response needs review/);
  assert.match(node('encounter-revenue-status').innerHTML,/<th scope="row">Copay \$25\.00<\/th><td>Paid/);assert.equal(ctx.workspace.billing.entries,originalLedger);assert.equal(ctx.workspace.billing.accounts,originalAccounts);assert.equal(posted.version,4);assert.equal(node('encounter-billing-detail').innerHTML,'UNSAVED CHARGE DRAFT');
  // A failed refresh keeps the last amounts and says they may be out of date; a failed first load shows none.
  ctx.api=async()=>{throw new Error('Synthetic offline')};await ctx.loadEncounterRevenueStatus(posted,true);assert.match(node('encounter-revenue-status').innerHTML,/These amounts could not be refreshed just now/);assert.match(node('encounter-revenue-status').innerHTML,/data-revenue-remittance="era-current"/);

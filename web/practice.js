@@ -17,19 +17,26 @@ async function showPracticeWorkspace({board='agenda'}={}){
  showTool('Practice overview');
  $('tools').innerHTML='<section id="practice-home" class="practice-home" aria-busy="true">'+(typeof skeletonMarkup==='function'?skeletonMarkup('tiles')+skeletonMarkup('rows'):'<p class="muted" role="status">Loading today…</p>')+'</section>';
  const start=new Date();start.setHours(0,0,0,0);const end=new Date(start);end.setDate(end.getDate()+1);
+ const current=()=>generation===practiceLoad&&Boolean($('practice-home')&&me);
+ const claimRequest=typeof workspaceResourceAllowed!=='function'||workspaceResourceAllowed('claims')
+  ?typeof loadClaimPages==='function'?loadClaimPages('/api/v1/billing/claims',current):api('/api/v1/billing/claims')
+  :null;
  const results=await Promise.allSettled([
   api(`/api/v1/schedule?${new URLSearchParams({start:start.toISOString(),end:end.toISOString()})}`),
   api('/api/v1/labs/inbox'),api('/api/v1/practice/worklist'),
   api('/api/v1/previsit/readiness'),api('/api/v1/follow-up/tasks?status=open'),
-  api('/api/v1/referrals/worklist?_count=100'),typeof workspaceResourceAllowed!=='function'||workspaceResourceAllowed('claims')?api('/api/v1/billing/claims'):null,
+  api('/api/v1/referrals/worklist?_count=100'),claimRequest,
   api(`/api/v1/practice/overview?${new URLSearchParams({tz:Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC'})}`),
   api(`/api/v1/schedule/markers?${new URLSearchParams({from:start.toISOString(),to:end.toISOString()})}`),
   practiceCanOpenIntakeReview()?api('/api/v1/previsit/readiness?status=submitted'):null
  ]);
- if(generation!==practiceLoad||!$('practice-home')||!me)return;
+ if(!current())return;
  const value=i=>results[i].status==='fulfilled'?results[i].value:null;
  const schedule=value(0),inbox=value(1),unfinished=value(2),previsit=value(3),followup=value(4),referrals=value(5),claims=value(6),overview=value(7),markers=value(8),intakeReview=value(9);
- practiceData={start,loadedAt:new Date(),results,schedule,inbox,unfinished,previsit,followup,referrals,claims,overview,markers,intakeReview,
+ const activeClaims=Array.isArray(claims?.items)&&typeof claimActiveWorklistRows==='function'?claimActiveWorklistRows(claims.items):null;
+ const claimWork=activeClaims&&typeof claimWorkGroup==='function'
+  ?activeClaims.map(row=>({row,group:claimWorkGroup(row)})):null;
+ practiceData={start,loadedAt:new Date(),results,schedule,inbox,unfinished,previsit,followup,referrals,claims,claimWork,overview,markers,intakeReview,
   appointments:(schedule?.appointments||[]).filter(a=>!['cancelled','no_show'].includes(a.status)).sort((a,b)=>a.starts_at.localeCompare(b.starts_at)),
   reports:inbox?[...inbox.items].sort((a,b)=>Number(b.critical)-Number(a.critical)):[]};
  renderPracticeWorkspace();
@@ -54,11 +61,19 @@ function practiceTrend(trend){
 }
 function practiceDashboardMarkup(d){
  const o=d.overview, waiting=n=>Number(n)>0?'attention':'';
+ // The overview contains financial totals for all attempts. Operational queues use active claims.
+ const counts=d.claimWork?{
+  send:d.claimWork.filter(item=>item.group==='send').length,
+  fix:d.claimWork.filter(item=>item.group==='fix').length
+ }:typeof claimActiveWorklistRows==='function'||!o?.claims?null:{
+  send:practiceClaimCount(o,'draft')+practiceClaimCount(o,'ready'),
+  fix:Number(o.claims.needs_correction||0)+practiceClaimCount(o,'rejected')
+ };
  return `<nav class="practice-dashboard practice-tiles" aria-label="Today's work">${[
   practiceTile('today','Appointments today',d.schedule?String(d.appointments.length):'—',''),
   practiceTile('notes','Notes to finish',d.unfinished?String(d.unfinished.total):'—','',waiting(d.unfinished?.total)),
-  practiceTile('claims-send','Claims to send',o?.claims?String(practiceClaimCount(o,'draft')+practiceClaimCount(o,'ready')):'—','',waiting(practiceClaimCount(o,'draft')+practiceClaimCount(o,'ready'))),
-  practiceTile('claims-fix','Claims needing a fix',o?.claims?String(Number(o.claims.needs_correction||0)+practiceClaimCount(o,'rejected')):'—','',waiting(Number(o?.claims?.needs_correction||0)+practiceClaimCount(o,'rejected'))),
+  practiceTile('claims-send','Claims to send',counts?.send??'—','',waiting(counts?.send)),
+  practiceTile('claims-fix','Claims needing a fix',counts?.fix??'—','',waiting(counts?.fix)),
   practiceCanOpenCollections(o?.money)?practiceTile('collected','Collected today',practiceMoney(o.money.collected_today_cents),''):'<div class="practice-tile"><span>Collected today</span><b>—</b></div>'
  ].join('')}</nav>`;
 }
@@ -179,6 +194,11 @@ function practiceStage(a,visit){
  if(visit&&a.status!=='completed')return visit.note_saved?'Wrap-up':'Encounter';
  if(a.status==='in_progress')return 'Encounter';
  if(a.status==='completed'){
+  const visitId=a.visit_id||visit?.visit_id||visit?.id;
+  const work=practiceData.claimWork?.filter(item=>visitId&&item.row.visit_id===visitId)||[];
+  if(work.some(item=>['send','fix','resubmit','delivery','payment'].includes(item.group)))return 'Claim';
+  if(work.some(item=>item.group==='wait'))return 'In flight';
+  if(work.length)return 'Done';
   const marker=practiceData.markers?.items?.find(m=>m.appointment_id===a.id);
   if(marker){
    if(marker.note&&marker.note!=='signed')return 'Wrap-up';
@@ -186,7 +206,6 @@ function practiceStage(a,visit){
    if(marker.charges==='draft')return 'Wrap-up';
    if(marker.claim||Object.hasOwn(marker,'claim')&&marker.charges)return 'Done';
   }
-  const visitId=a.visit_id||visit?.visit_id||visit?.id;
   const claims=(practiceData.claims?.items||[]).filter(c=>visitId&&c.visit_id===visitId);
   if(claims.some(c=>!['submitted','accepted','adjudicated','paid'].includes(c.status)))return 'Claim';
   return claims.length?'Done':'Wrap-up';
@@ -195,7 +214,7 @@ function practiceStage(a,visit){
  const intake=practiceData.previsit?.items?.find(i=>i.appointment_id===a.id);
  return intake&&!['reviewed','not_needed'].includes(intake.status)?'Intake':'Ready';
 }
-function practiceStagePill(a,visit){const stage=practiceStage(a,visit);return `<span class="practice-stage stage-${stage.toLowerCase()}">${stage}</span>`;}
+function practiceStagePill(a,visit){const stage=practiceStage(a,visit);return `<span class="practice-stage stage-${stage==='In flight'?'claim':stage.toLowerCase()}">${stage}</span>`;}
 function renderPracticeRows(){
  const {schedule,unfinished,appointments}=practiceData;
  const agenda=practiceBoardMode==='agenda',loaded=agenda?schedule:unfinished;

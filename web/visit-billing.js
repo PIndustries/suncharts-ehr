@@ -5,19 +5,46 @@
 // in the insurance claims list and on the patient billing page.
 const visitBillingStateNames={add_charges:'Add charges',sign_visit:'Sign the encounter',post_charges:'Post charges',self_pay_collect:'Self-pay: collect payment',prepare_claim:'Preparing claim',claim_cancelled:'Claim cancelled',fix_claim:'Claim needs details',send_claim:'Ready for claim review',correct_claim:'Charges changed after the claim was sent',waiting_insurer:'Waiting on insurer',claimmd_correction:'Clearinghouse correction needed',claimmd_received:'Received by the clearinghouse',post_response:'Insurer answered: review payment',claim_rejected:'Claim returned for correction',denied:'Payer denial',review_response:'Review insurer answer',patient_owes:'Patient owes',review_balance:'Balance not on the statement',patient_credit:'Patient credit',paid_in_full:'Paid in full',insurance_outside:'Insurance billed outside SunCharts',claim_restricted:'Posted'};
 function visitBillingStateName(state){return visitBillingStateNames[state]||'Billing status unavailable';}
-function visitBillingReturnTitle(claim){
- return claim?.payer_acceptance_recorded||String(claim?.payer_control_number||'').trim()?'Claim returned after payer acceptance':'Returned before payer acceptance';
+function visitBillingPayerAccepted(claim,detail={}){
+ if(typeof claimPayerAcceptanceRecorded==='function')return claimPayerAcceptanceRecorded(claim,detail);
+ return Boolean(claim?.payer_acceptance_recorded||claim?.claimmd_position?.payer_acceptance_recorded||
+  detail?.claimmd_position?.payer_acceptance_recorded||['accepted','adjudicated'].includes(claim?.status)||
+  String(claim?.payer_control_number||'').trim());
 }
-// A claim row carries only its own status; name it with the same words the encounter card uses.
-function visitBillingClaimState(claim){
+function rejectedAcceptanceNeedsReference(claim,detail){
+ return claim?.status==='rejected'&&visitBillingPayerAccepted(claim,detail)&&
+  (detail?.resend?.needs_payer_reference===true||!String(claim.payer_control_number||'').trim());
+}
+function visitBillingReturnTitle(claim,detail){
+ return visitBillingPayerAccepted(claim,detail)?'Claim returned after payer acceptance':'Returned before payer acceptance';
+}
+// Use the recorded claim and delivery evidence to name the same attempt on every screen.
+function visitBillingClaimState(claim,detail={}){
  if(!claim)return '';
+ const position=detail.claimmd_position||claim.claimmd_position||{},tracking=detail.tracking||{};
+ const handoff=detail.delivery_attempt||claim.claim_handoff;
+ if(claim.status==='void')return visitBillingStateNames.claim_cancelled;
+ if(claim.payer_denied===true||tracking.payer_denied===true||claim.answer?.denied===true)return visitBillingStateNames.denied;
+ if(claim.status==='rejected')return visitBillingReturnTitle(claim,detail);
+ if(claim.worklist_remittance?.id||claim.response_to_review)return 'Insurer response needs review';
  if((claim.crossover_tracking_only||claim.crossover)&&claim.status==='submitted')return 'Secondary insurer answered';
- if(['submitted','accepted'].includes(claim.status)&&claim.claimmd_position?.needs_correction===true)return visitBillingStateNames.claimmd_correction;
- if(claim.status==='submitted'&&claim.claimmd_position?.acknowledged===true)return visitBillingStateNames.claimmd_received;
- if(['draft','ready'].includes(claim.status)&&claim.claim_handoff&&typeof visitHandoffStatus==='function')return visitHandoffStatus(claim.claim_handoff);
- if(claim.status==='rejected')return visitBillingReturnTitle(claim);
- if(claim.status==='adjudicated'&&claim.payer_denied===true)return visitBillingStateNames.denied;
- return ({draft:visitBillingStateNames.send_claim,ready:visitBillingStateNames.send_claim,submitted:visitBillingStateNames.waiting_insurer,accepted:'Accepted by the payer',adjudicated:'Insurer answered',void:visitBillingStateNames.claim_cancelled})[claim.status]||'Claim status unavailable';
+ if(['submitted','accepted'].includes(claim.status)&&position.needs_correction===true)return 'Held by Claim.MD';
+ if(claim.status==='adjudicated'){
+  const posted=claim.remittance_posted===true||tracking.remittance_posted===true||Boolean(claim.answer?.remittance_id);
+  return posted?(Number(claim.paid_cents??tracking.paid_cents??claim.answer?.paid_cents)>0?'Payment posted':'Payer response posted'):'Payer response received';
+ }
+ if(visitBillingPayerAccepted(claim,detail))return 'Accepted by the payer';
+ if(handoff?.delivery_status==='unknown'||handoff?.outcome==='waiting')return 'Delivery unconfirmed';
+ if(handoff?.outcome==='queued')return 'Queued for Claim.MD';
+ if(position.acknowledged===true||handoff?.outcome==='delivered'&&handoff.receipt_reference)return 'Claim.MD received';
+ if(['draft','ready'].includes(claim.status)){
+  if(tracking.external_submission_recorded)return 'Submission recorded externally';
+  if(tracking.submissions?.some(item=>item.status==='delivered'))return 'Received by the clearinghouse';
+  if(handoff&&typeof visitHandoffStatus==='function')return visitHandoffStatus(handoff);
+  if(claim.worklist_issue||detail.preflight_issues?.length||detail.submission_issues?.length||claim.issues?.length)return visitBillingStateNames.fix_claim;
+  return visitBillingStateNames.send_claim;
+ }
+ return claim.status==='submitted'?visitBillingStateNames.waiting_insurer:'Claim status unavailable';
 }
 function visitBillingDate(value){
  if(!value)return '';
@@ -67,7 +94,7 @@ function visitBillingStatus(s,ctx={}){
  const owes=money(s.patient.owes_now_cents),paid=money(s.insurance.paid_cents),account=s.account?.id||'',claim=s.claim?.id||'',write=ctx.canWrite,create=ctx.canCreate;
  const button=(label,attribute)=>`<button type="button" class="primary" ${attribute}>${esc(label)}</button>`;
  const handoff=typeof visitHandoffEvidence==='function'?visitHandoffEvidence(s):null;
- if(handoff)return {headline:visitHandoffStatus(handoff),detail:visitHandoffDetail(handoff),action:''};
+ if(handoff&&!visitBillingPayerAccepted(s.claim))return {headline:visitHandoffStatus(handoff),detail:visitHandoffDetail(handoff),action:''};
  switch(s.state){
    case 'add_charges':return visitBillingChargesFilled()?{headline:'Check the charges',detail:'Filled in from the last visit.',action:create?button('Check the charges','data-encounter-charges'):''}:{headline:'Add charges',detail:'Add the procedures done at this encounter.',action:create?button('Add charges','data-encounter-charges'):''};
    case 'sign_visit':return {headline:'Charges can still be changed',detail:'The encounter note must be signed before the charges are posted.',action:reviewButton(s,ctx)||button('Continue the encounter note','data-revenue-documentation')};
@@ -84,12 +111,12 @@ function visitBillingStatus(s,ctx={}){
    case 'fix_claim':return {headline:`Claim to ${destination} needs details`,detail:'Nothing has been sent yet. Fill in what is missing right on the claim below.',issues:s.claim?.issues||[],action:write?button('Fix claim details',`data-visit-claim-fix="${esc(claim)}"`):''};
     case 'send_claim':return {headline:`Review claim for ${destination}`,detail:'Open the claim to check it before sending.',action:reviewButton(s,ctx)||(write&&ctx.claimsAllowed!==false?button('Review claim',`data-visit-claim-send="${esc(claim)}"`):'')};
     case 'correct_claim':return {headline:'Charges changed after the claim was sent',detail:`Send a corrected claim to ${destination}.`,action:button('Open claim',`data-revenue-claim="${esc(claim)}"`)};
-   case 'claimmd_correction':return {headline:'The clearinghouse found a problem with this claim',detail:'Review the clearinghouse response on the existing claim.',action:button('Review response',`data-revenue-claim="${esc(claim)}"`)};
-   case 'claimmd_received':return {headline:'Received by the clearinghouse',detail:'Waiting for payer acceptance.',action:button('Check claim status',`data-revenue-claim="${esc(claim)}"`)};
-   case 'waiting_insurer':return {headline:s.claim?.status==='accepted'?'Accepted by the payer':`Waiting on ${destination}`,detail:`${s.insurance.sent_on?`Claim sent ${visitBillingDate(s.insurance.sent_on)}. `:''}Waiting for the payer’s decision.`,action:button('Check claim status',`data-revenue-claim="${esc(claim)}"`)};
-   case 'post_response':return {headline:route?'Payer response received':`${insurer} answered`,detail:'Review their payment and post it to this encounter.',action:button('Review insurer payment',`data-revenue-remittance="${esc(s.claim?.response_to_review||'')}"`)};
-   case 'claim_rejected':return {headline:visitBillingReturnTitle(s.claim),detail:'Review the return reason and correct the claim before resubmitting.',action:button('Review returned claim',`data-revenue-claim="${esc(claim)}"`)};
-   case 'denied':return {headline:route?'Denied by the payer':`Denied by ${insurer}`,detail:'Review the payer’s decision and any balance the payer assigned to the patient.',action:button('Review payer decision',`data-revenue-claim="${esc(claim)}"`)};
+   case 'claimmd_correction':return {headline:'Held by Claim.MD',detail:'Review the clearinghouse response on the existing claim.',action:button('Review response',`data-revenue-claim="${esc(claim)}"`)};
+   case 'claimmd_received':return {headline:'Claim.MD received',detail:'Waiting for payer acceptance.',action:button('Check claim status',`data-revenue-claim="${esc(claim)}"`)};
+   case 'waiting_insurer':return {headline:s.claim?visitBillingClaimState(s.claim):`Waiting on ${destination}`,detail:`${s.insurance.sent_on?`Claim sent ${visitBillingDate(s.insurance.sent_on)}. `:''}Waiting for the payer’s decision.`,action:button('Check claim status',`data-revenue-claim="${esc(claim)}"`)};
+   case 'post_response':return {headline:'Insurer response needs review',detail:'Review their payment and post it to this encounter.',action:button('Review insurer payment',`data-revenue-remittance="${esc(s.claim?.response_to_review||'')}"`)};
+   case 'claim_rejected':return {headline:visitBillingReturnTitle(s.claim),detail:rejectedAcceptanceNeedsReference(s.claim)?'Find the payer claim reference before preparing a replacement.':'Review the return reason and correct the claim before resubmitting.',action:button(rejectedAcceptanceNeedsReference(s.claim)?'Review payer reference':'Review returned claim',`data-revenue-claim="${esc(claim)}"`)};
+   case 'denied':return {headline:visitBillingStateNames.denied,detail:'Review the payer’s decision and any balance the payer assigned to the patient.',action:button('Review payer decision',`data-revenue-claim="${esc(claim)}"`)};
    case 'review_response':return {headline:`Insurance paid ${paid}`,detail:`${money(s.insurance.unassigned_cents)} is not paid, written off or assigned to the patient yet. Review the insurer’s answer.`,action:button('Review insurer answer',`data-revenue-claim="${esc(claim)}"`)};
    case 'review_balance':return {headline:`${money(s.insurance.unassigned_cents)} is not on the patient’s statement`,detail:'The latest statement is paid, but the encounter still has a balance. Write the rest off or adjust it; a new statement then shows what is left.',action:create?button('Write off or adjust','data-new-ledger'):''};
    case 'patient_owes':return {headline:`Patient owes ${owes}`,detail:`Insurance paid ${paid}. Waiting for the patient.`,action:create?button('Collect payment','data-visit-collect'):''};
@@ -390,8 +417,8 @@ function visitBillingInsuranceWords(s){
  if(s.state==='claim_rejected')return visitBillingReturnTitle(s.claim);
  if(s.state==='denied')return 'Payer denial. Review the decision';
  if(s.state==='post_response')return 'Answered. Review and post their payment';
- if(s.state==='claimmd_correction')return 'The clearinghouse found a problem';
- if(s.state==='claimmd_received')return 'Received by the clearinghouse';
+ if(s.state==='claimmd_correction')return 'Held by Claim.MD';
+ if(s.state==='claimmd_received')return 'Claim.MD received';
  if(s.state==='correct_claim')return 'Charges changed after the claim was sent';
  if(s.state==='claim_cancelled')return 'Claim cancelled';
  return ({not_billed:'Claim is made when the charges are posted',not_sent:'Claim not sent yet',waiting:`Claim sent${i.sent_on?` ${visitBillingDate(i.sent_on)}`:''}. Waiting for their answer`,denied:'Denied',answered:s.claim?.answer?.payment_date?`Answered ${visitBillingDate(s.claim.answer.payment_date)}`:'Answered',outside:'Billed outside SunCharts',restricted:'Handled by billing staff'})[i.status]||'';

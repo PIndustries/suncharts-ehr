@@ -937,10 +937,7 @@ pub(crate) async fn summarize(
 
     let claim_json = latest.map(|c| {
         let mut row = c.row.clone();
-        let payer_acceptance_recorded = matches!(c.status(), "accepted" | "adjudicated")
-            || row["payer_control_number"]
-                .as_str()
-                .is_some_and(|number| !number.trim().is_empty());
+        let payer_acceptance_recorded = claimmd["payer_acceptance_recorded"] == true;
         if let Some(object) = row.as_object_mut() {
             object.remove("head");
             object.remove("snapshot_total_cents");

@@ -440,7 +440,17 @@ pub(crate) async fn claim_md_positions(
     if claims.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let rows: Vec<(Uuid, Value)> = sqlx::query_as("SELECT q.claim_id,jsonb_build_object('needs_correction',coalesce(w.reason=$3,false),'correction',CASE WHEN coalesce(w.reason=$3,false) THEN jsonb_build_object('message',w.message,'at',w.at) ELSE NULL END,'received_at',ack.at,'acknowledged',q.status='submitted' AND coalesce(r.event,'')='claimmd_received' AND m.messages IS NULL AND NOT coalesce(w.reason=$3,false)) FROM (SELECT c.tenant_id,c.id AS claim_id,c.status FROM ehr_claims c WHERE c.tenant_id=$1 AND c.id=ANY($2)) q LEFT JOIN LATERAL (SELECT cr.reason,cr.evidence->>'message' AS message,cr.created_at AS at FROM claim_revisions cr WHERE cr.tenant_id=q.tenant_id AND cr.claim_id=q.claim_id AND cr.evidence->>'evidence_origin'='claimmd_status_feed' AND cr.reason IN ($3,$4) ORDER BY cr.version DESC LIMIT 1) w ON true LEFT JOIN LATERAL (SELECT re.evidence->>'event' AS event FROM claim_revisions re WHERE re.tenant_id=q.tenant_id AND re.claim_id=q.claim_id AND re.evidence->>'event' IN ('claimmd_received','claimmd_payer_acceptance','claimmd_rejection') ORDER BY re.version DESC LIMIT 1) r ON true LEFT JOIN LATERAL (SELECT re.created_at AS at FROM claim_revisions re WHERE re.tenant_id=q.tenant_id AND re.claim_id=q.claim_id AND re.evidence->>'event'='claimmd_received' ORDER BY re.version DESC LIMIT 1) ack ON true LEFT JOIN LATERAL (SELECT 1 AS messages FROM claim_revisions mu WHERE mu.tenant_id=q.tenant_id AND mu.claim_id=q.claim_id AND (mu.evidence->>'event' IN ('claimmd_payer_acceptance','claimmd_rejection','claimmd_correction_settled') OR mu.evidence->>'action' IN ('record_acceptance','record_rejection','record_void','void_draft'))) m ON true")
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as("SELECT q.claim_id,jsonb_build_object('needs_correction',coalesce(w.reason=$3,false),'correction',CASE WHEN coalesce(w.reason=$3,false) THEN jsonb_build_object('message',w.message,'at',w.at) ELSE NULL END,'received_at',ack.at,'payer_acceptance_recorded',
+            q.status IN ('accepted','adjudicated') OR btrim(q.payer_control_number)<>'' OR EXISTS(
+                SELECT 1 FROM claim_revisions history
+                WHERE (history.tenant_id,history.claim_id)=(q.tenant_id,q.claim_id)
+                  AND (history.snapshot->>'status' IN ('accepted','adjudicated')
+                    OR btrim(coalesce(history.snapshot->>'payer_control_number',''))<>''
+                    OR history.evidence->>'action'='record_acceptance')
+            ) OR EXISTS(
+                SELECT 1 FROM edi_submissions s
+                WHERE (s.tenant_id,s.claim_id)=(q.tenant_id,q.claim_id) AND s.payer_outcome='accepted'
+            ),'acknowledged',q.status='submitted' AND coalesce(r.event,'')='claimmd_received' AND m.messages IS NULL AND NOT coalesce(w.reason=$3,false)) FROM (SELECT c.tenant_id,c.id AS claim_id,c.status,c.payer_control_number FROM ehr_claims c WHERE c.tenant_id=$1 AND c.id=ANY($2)) q LEFT JOIN LATERAL (SELECT cr.reason,cr.evidence->>'message' AS message,cr.created_at AS at FROM claim_revisions cr WHERE cr.tenant_id=q.tenant_id AND cr.claim_id=q.claim_id AND cr.evidence->>'evidence_origin'='claimmd_status_feed' AND cr.reason IN ($3,$4) ORDER BY cr.version DESC LIMIT 1) w ON true LEFT JOIN LATERAL (SELECT re.evidence->>'event' AS event FROM claim_revisions re WHERE re.tenant_id=q.tenant_id AND re.claim_id=q.claim_id AND re.evidence->>'event' IN ('claimmd_received','claimmd_payer_acceptance','claimmd_rejection') ORDER BY re.version DESC LIMIT 1) r ON true LEFT JOIN LATERAL (SELECT re.created_at AS at FROM claim_revisions re WHERE re.tenant_id=q.tenant_id AND re.claim_id=q.claim_id AND re.evidence->>'event'='claimmd_received' ORDER BY re.version DESC LIMIT 1) ack ON true LEFT JOIN LATERAL (SELECT 1 AS messages FROM claim_revisions mu WHERE mu.tenant_id=q.tenant_id AND mu.claim_id=q.claim_id AND (mu.evidence->>'event' IN ('claimmd_payer_acceptance','claimmd_rejection','claimmd_correction_settled') OR mu.evidence->>'action' IN ('record_acceptance','record_rejection','record_void','void_draft'))) m ON true")
         .bind(tenant)
         .bind(claims)
         .bind(CLAIMMD_WARNING_REASON)
@@ -987,6 +997,7 @@ async fn claims(
                 row["canceled_claim_recovery"] = json!(recovery);
             }
             if let Some(position) = positions.remove(&id) {
+                row["payer_acceptance_recorded"] = position["payer_acceptance_recorded"].clone();
                 row["claimmd_position"] = position;
             }
             if let Some(handoff) = handoffs.remove(&id) {
@@ -1405,6 +1416,15 @@ async fn create_claim(
                     "original resubmission requires a linked rejected claim without a payer control number",
                 ));
             }
+            let prior_position = claim_md_positions(&mut tx, a.tenant_id, &[parent]).await?;
+            if prior_position
+                .get(&parent)
+                .is_some_and(|position| position["payer_acceptance_recorded"] == true)
+            {
+                return Err(Error::Conflict(
+                    "payer acceptance is recorded; find the payer claim reference before preparing a replacement",
+                ));
+            }
         }
         ("replacement" | "void_request", Some(parent)) => {
             let prior = claim_row(&mut tx, &a, parent).await?;
@@ -1640,8 +1660,10 @@ async fn claim_detail(
     tx.commit().await?;
     let transport = clearinghouse_transport(db(&s)?, a.tenant_id, artifact_generated).await?;
     let (frequency, frequency_code) = claim_resend_plan_for(&payer_control);
+    let needs_payer_reference =
+        payer_control.trim().is_empty() && claimmd_position["payer_acceptance_recorded"] == true;
     let mut detail = json!({"claim":c,"preflight_issues":issues,"submission_issues":submission_issues,"can_confirm_self_policyholder":can_confirm_self_policyholder,"can_return_to_draft":can_return_to_draft,"transport":transport,"submission_defaults":submission_defaults,"tracking":tracking,
-            "resend":{"frequency":frequency,"frequency_code":frequency_code,"payer_control_number":payer_control},
+            "resend":{"frequency":(!needs_payer_reference).then_some(frequency),"frequency_code":(!needs_payer_reference).then_some(frequency_code),"payer_control_number":payer_control,"needs_payer_reference":needs_payer_reference},
             "claimmd_position":claimmd_position,
             "canceled_claim_recovery":canceled_claim_recovery,
             "responses":{"revisions":responses,"feed":feed}});

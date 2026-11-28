@@ -455,7 +455,7 @@ function visitEncounterClaimStatus(s,ctx,sent){
  const status=visitBillingStatus(s,ctx);
  const ready=visitSignedClaimReady(s,ctx,sent,blocking);
  let line=status.headline,hint='',action='',feedback='';
- if(handoff){
+ if(handoff&&!visitBillingPayerAccepted(s.claim)){
   line=visitHandoffStatus(handoff);hint=visitHandoffDetail(handoff);
   if(visitSignedClaimHasAttempt(handoff)&&handoff.outcome!=='delivered')label='Check delivery';
   else if(visitHandoffCanResume(handoff)&&missing)action=codeIssue?'':visitSignedClaimIssueAction(missing,s,ctx);
@@ -470,7 +470,7 @@ function visitEncounterClaimStatus(s,ctx,sent){
   hint=status.detail;
   if(s.state==='post_response')hint='Review the payment in the Payment section.';
   if(s.state==='claimmd_correction')label=visitCanCorrectHeldClaim(ctx)&&correction?.line?.code?'Fix '+correction.line.code:'Review response';
-  if(s.state==='claim_rejected')label='Review returned claim';
+  if(s.state==='claim_rejected')label=rejectedAcceptanceNeedsReference(s.claim)?'Review payer reference':'Review returned claim';
   if(s.state==='denied')label='Review payer decision';
  }else if(unsigned){
   line='Needs clinician signature';
@@ -511,8 +511,9 @@ function visitSignedClaimStage(s,detail){
  const position=detail?.claimmd_position||claim.claimmd_position||s.claimmd||s.insurance?.claimmd||{};
  const reports=(tracking.reports||[]).map(row=>row.evidence||{});
  const received=reports.some(row=>row.senderid==='CLMMD'&&String(row.message?.status||row.status).toUpperCase()==='A');
- const payerAccepted=claim.payer_acceptance_recorded||claim.status==='accepted'||claim.status==='adjudicated'||(typeof claimResendPlan==='function'
-  ?claimResendPlan(claim).kind==='replacement':!!claim.payer_control_number);
+ const payerAccepted=visitBillingPayerAccepted(claim,detail);
+ const stageLabel=visitBillingClaimState(claim,detail||{});
+ const needsPayerReference=rejectedAcceptanceNeedsReference(claim,detail);
  const rejection=[...reports].reverse().find(row=>[row.message?.status,row.status].some(value=>String(value).toUpperCase()==='R'));
  const feed=detail?.responses?.feed?.[0];
  const sender=String(rejection?.senderid||feed?.sender||'').toUpperCase();
@@ -534,24 +535,24 @@ function visitSignedClaimStage(s,detail){
   claim.status==='adjudicated'?tracking.remittance_posted?(tracking.paid_cents>0?'Payment posted':'Payer response posted'):'Payer response received':
   payerAccepted?'Acceptance recorded':held?'No payer acceptance on file':
   claim.status==='submitted'?'Waiting for a response':'No payer response recorded';
- if(held)return {tone:'warning',title:'Clearinghouse correction needed',reason:position.correction?.message||position.message||s.claimmd?.message||'',correction:position.correction,delivery,payer,next:'Review the clearinghouse response before resubmitting.'};
+ if(held)return {tone:'warning',title:'Held by Claim.MD',reason:position.correction?.message||position.message||s.claimmd?.message||'',correction:position.correction,delivery,payer,next:'Review the clearinghouse response before resubmitting.'};
  if(rejected){
-  const title=typeof visitBillingReturnTitle==='function'?visitBillingReturnTitle(claim):returnedBeforeAcceptance?'Returned before payer acceptance':'Claim returned after payer acceptance';
-  return {tone:'warning',title,reason:responseReason||'',delivery,payer,next:'Review the response and correct the claim before resubmitting.'};
+  const title=visitBillingReturnTitle(claim,detail);
+  return {tone:'warning',title,reason:responseReason||'',delivery,payer,next:needsPayerReference?'Find the payer claim reference before preparing a replacement.':'Review the response and correct the claim before resubmitting.'};
  }
  if(denied)return {tone:'warning',title:'Payer denial',reason:responseReason||'',delivery,payer,next:s.state==='denied'?'Review the payer’s response before choosing how to resolve the balance.':'See Payment for the current balance.'};
  const attempt=detail?.delivery_attempt||
   (typeof claimMdDeliveryAttempt==='function'?claimMdDeliveryAttempt(detail,handoff):handoff);
  const currentDelivery=visitSignedClaimDeliveryStage(attempt);
  if(currentDelivery){
-  if(payerAccepted)return {...currentDelivery,title:claim.status==='adjudicated'?'Payer response received':'Payer accepted the claim',next:'',delivery,payer};
+  if(payerAccepted||claim.response_to_review)return {...currentDelivery,title:stageLabel,next:'',delivery,payer};
   return {...currentDelivery,delivery,payer};
  }
  if(claim.status==='submitted'&&!payerAccepted&&(received||position.acknowledged)){
-  return {tone:'neutral',title:'Received by the clearinghouse',reason:'',delivery,payer,next:'Waiting for payer acceptance.'};
+  return {tone:'neutral',title:stageLabel==='Waiting on insurer'?'Claim.MD received':stageLabel,reason:'',delivery,payer,next:'Waiting for payer acceptance.'};
  }
  const status=visitBillingStatus(s);
- return {tone:'neutral',title:status.headline,reason:'',delivery,payer,next:status.detail};
+ return {tone:'neutral',title:claim.id?stageLabel:status.headline,reason:'',delivery,payer,next:status.detail};
 }
 function visitSignedClaimReady(s,ctx,sent,blocking){
  const claim=s.claim;
