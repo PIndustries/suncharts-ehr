@@ -621,7 +621,7 @@ function claimQuickFixMarkup(claim,inputs,canConfirmSelf=false,address,inline=fa
  const postalPattern='required inputmode="numeric" pattern="[0-9]{5}(-?[0-9]{4})?" maxlength="10" autocomplete="postal-code"';
  const postalBox=(field,name,label)=>{
   const saved=postalPart(field);
-  return saved?.line1&&saved.city&&saved.state?`<fieldset><legend>${esc(label)}</legend><p class="muted">${esc([saved.line1,saved.line2,saved.city,saved.state].filter(Boolean).join(', '))}</p>${box(name,'ZIP code','',postalPattern)}</fieldset>`:'';
+  return saved?.line1&&saved.city&&saved.state?`<fieldset data-claim-postal-address="${esc(claimPostalAddressKey(saved))}"><legend>${esc(label)}</legend><p class="muted">${esc([saved.line1,saved.line2,saved.city,saved.state].filter(Boolean).join(', '))}</p>${box(name,'ZIP code','',postalPattern)}</fieldset>`:'';
  };
  if(canConfirmSelf){
   const formatted=address?[address.line1,address.line2,address.city,[address.state,address.postal_code].filter(Boolean).join(' ')].filter(Boolean).join(', '):'';
@@ -640,6 +640,9 @@ function claimQuickFixMarkup(claim,inputs,canConfirmSelf=false,address,inline=fa
  for(const [name,label,extra] of [['billing_provider_name','Billing provider name','maxlength="60"'],['tax_id','Practice tax ID (9 digits)','inputmode="numeric" pattern="[0-9]{2}-?[0-9]{7}"'],['billing_npi','Billing NPI (10 digits)','inputmode="numeric" pattern="[0-9]{10}"'],['rendering_npi','Rendering NPI (10 digits)','inputmode="numeric" pattern="[0-9]{10}"'],['billing_address','Billing address','maxlength="1000"'],['place_of_service','Place of service (2 digits, 11 = office)','inputmode="numeric" pattern="[0-9]{2}"']])
   if(inputs.has(name))parts.push((name==='billing_address'&&postalBox('billing_address','billing_postal_code',label))||box(name,label,v[name],`required ${extra}`));
  return `<form id="claim-quick-fix" class="claim-quick-fix" data-claim="${esc(claim.id)}" data-claim-version="${esc(claim.version)}"${inline?' data-claim-autosave novalidate':' hidden'}>${parts.join('')}${inline?'<p class="muted claim-save-status" role="status" data-claim-save-status></p><button type="submit" data-claim-save-retry hidden>Retry saving</button>':`<div class="actions">${inputs.size?'<button type="submit" class="primary">Save and check again</button>':''}<button type="button" data-claim-quick-fix-cancel>Cancel</button></div>`}</form>`;
+}
+function claimPostalAddressKey(address){
+ return JSON.stringify([address?.line1,address?.line2,address?.city,address?.state||address?.region].map(value=>String(value||'').trim()));
 }
 function claimMissingMarkup(buckets,claim,detail={},autoSave=false){
  const fixable=claimQuickFixable(claim),inline=new Set();
@@ -665,6 +668,7 @@ async function saveClaimQuickFix(form,edits){
  if(!claim||claim.id!==form.dataset.claim)throw new Error('This claim is no longer open. Open it again.');
  requireClaimContext(context,claim);
  const values=Object.fromEntries(new FormData(form)),data=edits||values,controls=[...form.querySelectorAll('button,input')];
+ const viewedPostalAddress=name=>form.elements?.namedItem?.(name)?.closest('[data-claim-postal-address]')?.dataset.claimPostalAddress;
  const focused=edits&&typeof document!=='undefined'&&form.contains?.(document.activeElement)?document.activeElement.name:'';
  controls.forEach(control=>{control.disabled=true;});
  try{
@@ -674,6 +678,8 @@ async function saveClaimQuickFix(form,edits){
   if('address_line1' in data){
    const profile=await api(`/api/v1/patients/${claim.patient_id}/demographics`),content={...(profile.content||{})};
    requireClaimContext(context,savedClaim);
+   if(viewedPostalAddress('address_postal_code')&&viewedPostalAddress('address_postal_code')!==claimPostalAddressKey(content.address))
+    throw new Error('The patient address changed. Reopen the claim to review it.');
    content.address={...(content.address||{}),line1:data.address_line1.trim(),line2:data.address_line2.trim()||null,city:data.address_city.trim(),region:data.address_region.trim().toUpperCase(),postal_code:data.address_postal_code.trim(),country:content.address?.country||'US'};
    await api(`/api/v1/patients/${claim.patient_id}/demographics`,'PUT',{content,reason:'Address added from the claim page'},profile.version);
   }
@@ -692,7 +698,7 @@ async function saveClaimQuickFix(form,edits){
   }
   for(const [input,field] of Object.entries(claimQuickPostalFields))if(input in data){
    const saved=savedDetail.submission_defaults?.[field];
-   if(!saved?.line1||!saved.city||!saved.state||content[field]!==savedClaim.content[field])
+   if(!saved?.line1||!saved.city||!saved.state||content[field]!==savedClaim.content[field]||viewedPostalAddress(input)!==claimPostalAddressKey(saved))
     throw new Error('The address changed. Reopen the claim to review the current address.');
    changed[field]=[saved.line1,saved.line2,saved.city,`${saved.state} ${data[input].trim()}`].filter(Boolean).join(', ');
   }
@@ -1259,7 +1265,7 @@ async function claimFixInsurance(claim,plan,warning=''){
 async function openClaimPatientRecord(patientId,section){
  if(!patientId)return;
  const context=claimContextSnapshot(),identity=typeof me==='undefined'?undefined:me;
- if(selected!==patientId&&typeof selectPatient==='function'){
+ if((selected!==patientId||$('clinical-workspace')?.hidden)&&typeof selectPatient==='function'){
   await selectPatient(patientId,true,()=>(typeof me==='undefined'?undefined:me)===identity&&claimContextCurrent(context));
   if((typeof me==='undefined'?undefined:me)!==identity||!claimContextCurrent(context))return;
  }
