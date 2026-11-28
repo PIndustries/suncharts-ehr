@@ -27,6 +27,12 @@ function cameBack({memberId='SYN-MEMBER-1',status='rejected',payerControlNumber=
    responses:{revisions:recorded?[{version:3,action:'record_rejection',reason:recorded}]:[],feed:feed?[{status:'R',sender:'SYN-CLEARINGHOUSE',message:feed,received_at:'2026-11-08'}]:[]}}};
 }
 const report=(options)=>{const {claim,detail}=cameBack(options);return claimProblemReport(claim,detail);};
+const approvalMessage='Code 496 - Submitter not approved for electronic claim submissions on behalf of this entity. Billing Provider';
+const approval=cameBack({feed:approvalMessage});
+assert.equal(context.claimSubmitterApproval(approval.claim,approval.detail).prov_npi,content.billing_npi);
+assert.equal(context.claimSubmitterApproval(approval.claim,approval.detail).payerid,'SYN-PAYER');
+const payerCorrection=cameBack({feed:'2377 Invalid Subscriber ID',message:approvalMessage});
+assert.equal(context.claimSubmitterApproval(payerCorrection.claim,payerCorrection.detail),null,'only the latest matched return can start an enrollment review');
 
 // Not a claim that came back: nothing is shown at all.
 for(const status of ['draft','ready','submitted','accepted','adjudicated','void']){
@@ -100,6 +106,13 @@ assert.equal(denied.payerControlNumber,'123456700001');
 assert.match(denied.words,/replacement \(code 7\)/);
 assert.match(denied.words,/123456700001/);
 assert.equal(claimResendPlan({status:'denied',payer_control_number:'  9  '}).code,'7','a payer number of spaces only is no payer number');
+const noReference={status:'rejected',payer_control_number:''};
+const acceptanceEvidence={claimmd_position:{payer_acceptance_recorded:true}};
+assert.equal(claimResendPlan(noReference,acceptanceEvidence).kind,'review');
+const missingReference=claimProblemBoxMarkup(claimProblemReport(noReference,acceptanceEvidence));
+assert.match(missingReference,/Find the payer claim reference/);
+assert.match(missingReference,/data-claimmd-review-response/);
+assert.doesNotMatch(missingReference,/data-claim-fix-resend|new claim \(code 1\)/);
 assert.equal(report({message:'2377 Invalid Subscriber ID'}).resend.code,'1','a clearinghouse rejection goes back as a new claim');
 assert.equal(report({message:'26 Not eligible',payerControlNumber:'123456700002'}).resend.code,'7','a payer denial goes back as a replacement');
 assert.match(report({message:'26 Not eligible',payerControlNumber:'123456700002'}).resend.words,/claim number 123456700002/);

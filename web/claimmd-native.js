@@ -279,7 +279,7 @@ function claimMdSubmitEditor(detail,afterQueue,active){
   ${claimMdReviewFacts(claim,account,defaults)}${fields.map(item=>item.hidden).join('')}${addresses.map(item=>item.completed).join('')}${advanced?'':demographics+filing}
   ${missing?`<section><h4>Complete before sending</h4><div class="form-grid">${fields.map(item=>item.markup).join('')}</div>${addresses.map(item=>item.markup).join('')}</section>`:''}
   ${advanced||['line1','line2','city','state','postal_code'].map(key=>hidden('payer_'+key,defaults.payer_address?.[key])).join('')}
-  ${testNote}${claimMdReviewAttestation(synthetic)}${hidden('reason','Reviewed claim for electronic submission')}<div class="actions">${back}${primary}</div></form>`);
+  ${testNote}${hidden('reason','Reviewed claim for electronic submission')}<footer class="claim-send-footer">${claimMdReviewAttestation(synthetic)}<div class="actions">${back}${primary}</div></footer></form>`);
  const form=$('claimmd-submit-form');
  if(form){
   form.claimViewContext=context;form.claimRecord=claim;form.claimIdentity=me;form.claimMdDetail=detail;

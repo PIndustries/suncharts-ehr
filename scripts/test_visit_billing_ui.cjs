@@ -54,12 +54,12 @@ const states=[
   // Both ready and draft claims open the same review before sending.
   [visitSummary({claim:{status:'ready'}}),'Review claim for Synthetic Medicare PPO','Review claim','data-visit-review-open="account"',/Open the claim to check it before sending\./],
   [visitSummary({claim:{status:'draft'}}),'Review claim for Synthetic Medicare PPO','Review claim','data-visit-review-open="account"',/Open the claim to check it before sending\./],
- [visitSummary({state:'waiting_insurer',waiting_on:'insurer',insurance:{status:'waiting',sent_on:'2026-11-12'},claim:{status:'submitted',sent_on:'2026-11-12'}}),'Waiting on Synthetic Medicare PPO','Check claim status','data-revenue-claim="claim"',/Claim sent Nov 12, 2026\. Waiting for the payer’s decision./],
- [visitSummary({state:'claimmd_received',waiting_on:'insurer',insurance:{status:'received'},claim:{status:'submitted'}}),'Received by the clearinghouse','Check claim status','data-revenue-claim="claim"',/Waiting for payer acceptance\./],
+ [visitSummary({state:'waiting_insurer',waiting_on:'insurer',insurance:{status:'waiting',sent_on:'2026-11-12'},claim:{status:'submitted',sent_on:'2026-11-12'}}),'Waiting on insurer','Check claim status','data-revenue-claim="claim"',/Claim sent Nov 12, 2026\. Waiting for the payer’s decision./],
+ [visitSummary({state:'claimmd_received',waiting_on:'insurer',insurance:{status:'received'},claim:{status:'submitted'}}),'Claim.MD received','Check claim status','data-revenue-claim="claim"',/Waiting for payer acceptance\./],
  [visitSummary({state:'waiting_insurer',waiting_on:'insurer',insurance:{status:'waiting'},claim:{status:'accepted'}}),'Accepted by the payer','Check claim status','data-revenue-claim="claim"',/Waiting for the payer’s decision\./],
- [visitSummary({state:'post_response',insurance:{status:'waiting'},claim:{status:'submitted',response_to_review:'era-1'}}),'Synthetic Medicare PPO answered','Review insurer payment','data-revenue-remittance="era-1"',/post it to this encounter/],
+ [visitSummary({state:'post_response',insurance:{status:'waiting'},claim:{status:'submitted',response_to_review:'era-1'}}),'Insurer response needs review','Review insurer payment','data-revenue-remittance="era-1"',/post it to this encounter/],
  [visitSummary({state:'claim_rejected',insurance:{status:'rejected'},claim:{status:'rejected'}}),'Returned before payer acceptance','Review returned claim','data-revenue-claim="claim"',/Review the return reason and correct the claim before resubmitting/],
- [visitSummary({state:'denied',insurance:{status:'denied'},claim:{status:'adjudicated',answer:{denied:true}}}),'Denied by Synthetic Medicare PPO','Review payer decision','data-revenue-claim="claim"',/Review the payer’s decision/],
+ [visitSummary({state:'denied',insurance:{status:'denied'},claim:{status:'adjudicated',answer:{denied:true}}}),'Payer denial','Review payer decision','data-revenue-claim="claim"',/Review the payer’s decision/],
   [visitSummary({state:'review_response',insurance:{status:'answered',paid_cents:20000,adjusted_cents:4000,pending_cents:0,unassigned_cents:7000},claim:{status:'adjudicated',answer:{payment_date:'2026-11-20'}}}),'Insurance paid $200.00','Review insurer answer','data-revenue-claim="claim"',/\$70\.00 is not paid, written off or assigned to the patient yet/],
   [visitSummary({state:'patient_owes',waiting_on:'patient',insurance:{status:'answered',paid_cents:20000,adjusted_cents:4000,pending_cents:0},patient:{copay_cents:null,copay_paid_cents:null,copay_due_cents:null,paid_above_copay_cents:null,received_cents:0,receipts_applied_cents:0,other_patient_payments_cents:0,adjustment_cents:0,unapplied_cents:0,overpaid_cents:0,credit_cents:0,receipt_needs_review:false,responsibility_cents:4000,responsibility_source:'insurer_response',owes_now_cents:3000},balance_cents:3000,claim:{status:'adjudicated',answer:{payment_date:'2026-11-20'}}}),'Patient owes $30.00','Collect payment','data-visit-collect',/Insurance paid \$200\.00\. Waiting for the patient/],
  [visitSummary({state:'insurance_outside',claim:null,insurance:{electronic:false,status:'outside'}}),'Synthetic Medicare PPO is billed outside SunCharts','Record insurer payment','data-new-ledger',/no claim is sent from SunCharts/],
@@ -249,7 +249,7 @@ assert.equal(ctx.visitBillingClaimState({status:'ready'}),'Ready for claim revie
 assert.equal(ctx.visitBillingClaimState({status:'rejected'}),'Returned before payer acceptance');
 assert.equal(ctx.visitBillingClaimState({status:'rejected',payer_acceptance_recorded:true}),'Claim returned after payer acceptance');
 assert.equal(ctx.visitBillingClaimState({status:'adjudicated',payer_denied:true}),'Payer denial');
-assert.equal(ctx.visitBillingClaimState({status:'adjudicated'}),'Insurer answered');assert.equal(ctx.visitBillingClaimState({status:'submitted',crossover_tracking_only:true}),'Secondary insurer answered');
+assert.equal(ctx.visitBillingClaimState({status:'adjudicated'}),'Payer response received');assert.equal(ctx.visitBillingClaimState({status:'submitted',crossover_tracking_only:true}),'Secondary insurer answered');
 assert.equal(ctx.visitBillingStateName('waiting_insurer'),'Waiting on insurer');assert.equal(ctx.visitBillingStateName('send_claim'),ctx.visitBillingClaimState({status:'draft'}),'one vocabulary for the card and the claims list');
 // A posted visit's charge status says "Posted", never "Charges are final", in the card, its
 // breakdown, the state name list and the history line.
@@ -273,7 +273,7 @@ for(const action of ['postVisitChargesFromCard','prepareVisitClaim','openVisitSt
 }
 assert.match(revenueSource,/finally\{state\.pending=null;render\(\);/,'and the reload is drawn whether the read succeeds or not');
 const claimsSource=fs.readFileSync('web/claims.js','utf8'),overviewSource=fs.readFileSync('web/billing-overview.js','utf8');
-assert.match(claimsSource,/function claimStatusLabel\(claim\)\{[\s\S]*?if\(typeof visitBillingClaimState==='function'\)return visitBillingClaimState\(claim\)/);assert.match(overviewSource,/visitBillingStateName\(row\.billing_state\)/);
+assert.match(claimsSource,/function claimStatusLabel\(claim,detail=\{\}\)\{[\s\S]*?if\(typeof visitBillingClaimState==='function'\)return visitBillingClaimState\(claim,detail\)/);assert.match(overviewSource,/visitBillingStateName\(row\.billing_state\)/);
 // No hard-coded colours anywhere in the card's styles or markup.
 const css=fs.readFileSync('web/visit-billing.css','utf8');assert.doesNotMatch(css,/#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|[:\s](white|black|red|green|blue|gray|grey|orange|yellow)[;}\s]/);assert.match(css,/var\(--line\)/);
 assert.doesNotMatch(fs.readFileSync('web/visit-billing.js','utf8'),/style="|#[0-9a-fA-F]{6}\b|rgb\(/);

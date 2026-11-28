@@ -455,7 +455,7 @@ function visitEncounterClaimStatus(s,ctx,sent){
  const status=visitBillingStatus(s,ctx);
  const ready=visitSignedClaimReady(s,ctx,sent,blocking);
  let line=status.headline,hint='',action='',feedback='';
- if(handoff){
+ if(handoff&&!visitBillingPayerAccepted(s.claim)){
   line=visitHandoffStatus(handoff);hint=visitHandoffDetail(handoff);
   if(visitSignedClaimHasAttempt(handoff)&&handoff.outcome!=='delivered')label='Check delivery';
   else if(visitHandoffCanResume(handoff)&&missing)action=codeIssue?'':visitSignedClaimIssueAction(missing,s,ctx);
@@ -470,7 +470,7 @@ function visitEncounterClaimStatus(s,ctx,sent){
   hint=status.detail;
   if(s.state==='post_response')hint='Review the payment in the Payment section.';
   if(s.state==='claimmd_correction')label=visitCanCorrectHeldClaim(ctx)&&correction?.line?.code?'Fix '+correction.line.code:'Review response';
-  if(s.state==='claim_rejected')label='Review returned claim';
+  if(s.state==='claim_rejected')label=rejectedAcceptanceNeedsReference(s.claim)?'Review payer reference':'Review returned claim';
   if(s.state==='denied')label='Review payer decision';
  }else if(unsigned){
   line='Needs clinician signature';
@@ -511,8 +511,9 @@ function visitSignedClaimStage(s,detail){
  const position=detail?.claimmd_position||claim.claimmd_position||s.claimmd||s.insurance?.claimmd||{};
  const reports=(tracking.reports||[]).map(row=>row.evidence||{});
  const received=reports.some(row=>row.senderid==='CLMMD'&&String(row.message?.status||row.status).toUpperCase()==='A');
- const payerAccepted=claim.payer_acceptance_recorded||claim.status==='accepted'||claim.status==='adjudicated'||(typeof claimResendPlan==='function'
-  ?claimResendPlan(claim).kind==='replacement':!!claim.payer_control_number);
+ const payerAccepted=visitBillingPayerAccepted(claim,detail);
+ const stageLabel=visitBillingClaimState(claim,detail||{});
+ const needsPayerReference=rejectedAcceptanceNeedsReference(claim,detail);
  const rejection=[...reports].reverse().find(row=>[row.message?.status,row.status].some(value=>String(value).toUpperCase()==='R'));
  const feed=detail?.responses?.feed?.[0];
  const sender=String(rejection?.senderid||feed?.sender||'').toUpperCase();
@@ -534,24 +535,24 @@ function visitSignedClaimStage(s,detail){
   claim.status==='adjudicated'?tracking.remittance_posted?(tracking.paid_cents>0?'Payment posted':'Payer response posted'):'Payer response received':
   payerAccepted?'Acceptance recorded':held?'No payer acceptance on file':
   claim.status==='submitted'?'Waiting for a response':'No payer response recorded';
- if(held)return {tone:'warning',title:'Clearinghouse correction needed',reason:position.correction?.message||position.message||s.claimmd?.message||'',correction:position.correction,delivery,payer,next:'Review the clearinghouse response before resubmitting.'};
+ if(held)return {tone:'warning',title:'Held by Claim.MD',reason:position.correction?.message||position.message||s.claimmd?.message||'',correction:position.correction,delivery,payer,next:'Review the clearinghouse response before resubmitting.'};
  if(rejected){
-  const title=typeof visitBillingReturnTitle==='function'?visitBillingReturnTitle(claim):returnedBeforeAcceptance?'Returned before payer acceptance':'Claim returned after payer acceptance';
-  return {tone:'warning',title,reason:responseReason||'',delivery,payer,next:'Review the response and correct the claim before resubmitting.'};
+  const title=visitBillingReturnTitle(claim,detail);
+  return {tone:'warning',title,reason:responseReason||'',delivery,payer,next:needsPayerReference?'Find the payer claim reference before preparing a replacement.':'Review the response and correct the claim before resubmitting.'};
  }
  if(denied)return {tone:'warning',title:'Payer denial',reason:responseReason||'',delivery,payer,next:s.state==='denied'?'Review the payer’s response before choosing how to resolve the balance.':'See Payment for the current balance.'};
  const attempt=detail?.delivery_attempt||
   (typeof claimMdDeliveryAttempt==='function'?claimMdDeliveryAttempt(detail,handoff):handoff);
  const currentDelivery=visitSignedClaimDeliveryStage(attempt);
  if(currentDelivery){
-  if(payerAccepted)return {...currentDelivery,title:claim.status==='adjudicated'?'Payer response received':'Payer accepted the claim',next:'',delivery,payer};
+  if(payerAccepted||claim.response_to_review)return {...currentDelivery,title:stageLabel,next:'',delivery,payer};
   return {...currentDelivery,delivery,payer};
  }
  if(claim.status==='submitted'&&!payerAccepted&&(received||position.acknowledged)){
-  return {tone:'neutral',title:'Received by the clearinghouse',reason:'',delivery,payer,next:'Waiting for payer acceptance.'};
+  return {tone:'neutral',title:stageLabel==='Waiting on insurer'?'Claim.MD received':stageLabel,reason:'',delivery,payer,next:'Waiting for payer acceptance.'};
  }
  const status=visitBillingStatus(s);
- return {tone:'neutral',title:status.headline,reason:'',delivery,payer,next:status.detail};
+ return {tone:'neutral',title:claim.id?stageLabel:status.headline,reason:'',delivery,payer,next:status.detail};
 }
 function visitSignedClaimReady(s,ctx,sent,blocking){
  const claim=s.claim;
@@ -637,7 +638,7 @@ function visitSignedClaimOverview(s,ctx,sent,detail,ready=null,checking=false){
  const finalReview=ready?.finalSend&&Array.isArray(claim.preflight_issues);
  const finalSend=finalReview?visitReviewButton('Send claim to Claim.MD','class="primary" data-signed-claim-send aria-describedby="signed-claim-attestation"'):'';
  const manualReview=ready?.manualReview&&Array.isArray(claim.preflight_issues)?visitReviewButton('Review and send','class="primary" data-signed-claim-native-review'):'';
- const readyActions=claim.id&&!sent&&!checking&&!attempt&&!blocking&&ctx.claimsAllowed?`<div class="actions signed-claim-ready-actions">${finalSend||manualReview||(ready?.action?visitReviewButton(ready.action,`class="primary" data-signed-claim-continue ${ready.attribute}`):'')}${visitReviewButton('Preview claim form',`data-encounter-claim-form="${esc(claim.id)}"`)}</div>`:'';
+ const readyActions=claim.id&&!sent&&!checking&&!attempt&&!blocking&&ctx.claimsAllowed?`<div class="actions signed-claim-ready-actions">${finalSend||manualReview||(ready?.action?visitReviewButton(ready.action,`class="primary" data-signed-claim-continue ${ready.attribute}`):'')}<details class="claim-primary-form"><summary>Claim form</summary>${visitReviewButton('Preview claim form',`data-encounter-claim-form="${esc(claim.id)}"`)}</details></div>`:'';
  return `<div class="signed-claim-identity">${name?`<p class="signed-claim-person">${esc(name)}</p>`:''}${claim.control_number?`<p class="muted">Claim ${esc(claim.control_number)}</p>`:''}</div>
  <dl class="signed-claim-meta">${info(destination?'Insurance coverage':'Payer',insurer)}${info('Claim destination',destination)}${info('Service date',dateValue)}${info('Billed',Number.isSafeInteger(total)?money(total):null)}${authorization}</dl>
  <section class="signed-claim-stage" data-tone="${stage.tone}" aria-label="Claim status">
@@ -651,7 +652,10 @@ function visitSignedClaimDetailBody(s,ctx,sent,ready=visitSignedClaimReady(s,ctx
  const claim=s.claim,account=claim?.snapshot?.account||visitReviewAccount()||s.account||{},content=claim?.content||{},defaults=visitReviewProviderDefaults(s);
  const coverage=account.coverage_snapshot?.coverage?.content||visitReviewPayer(s).coverage||{};
  const lines=account.content?.lines||[],diagnoses=content.diagnosis_codes||[...new Set(lines.flatMap(row=>row.diagnosis_codes||[]))];
- const checks=visitSignedClaimChecks(s,ctx,sent);
+ const allChecks=visitSignedClaimChecks(s,ctx,sent);
+ const relationship=allChecks.find(check=>check.key==='insurance-subscriber_relationship');
+ const checks=relationship?[relationship,...allChecks.filter(check=>check!==relationship&&
+  !['insurance-subscriber_address','insurance-subscriber_birth_date'].includes(check.key))]:allChecks;
  const mayEdit=!sent&&ctx.canWrite&&ctx.claimsAllowed;
  const button=(label,attrs)=>mayEdit?visitReviewButton(label,attrs):'';
  const issue=check=>{
@@ -709,11 +713,11 @@ function visitSignedClaimDetailBody(s,ctx,sent,ready=visitSignedClaimReady(s,ctx
 function visitSignedHeldModifierList(value){
  return String(value||'').toUpperCase().split(/[\s,]+/).filter(Boolean);
 }
-function mountVisitSignedHeldEditor(dialog,node,{claimId,current,ctx,panels}){
+function mountVisitSignedHeldEditor(dialog,node,{claimId,current,ctx,panels,visitId,patientId}){
  const section=document.createElement('section');
  section.hidden=true;section.className='signed-claim-held-editor';
  node.append(section);
- let record,draftInput,status,timer,work,sourceLine,version,reviewing=false,panelVisibility=[];
+ let record,draftInput,status,timer,work,reviewWork,sourceLine,version,procedure='',panelVisibility=[];
  const pathname=`${visitReviewClaimsBase()}/${encodeURIComponent(claimId)}/claimmd-correction`;
  const modifiers=()=>visitSignedHeldModifierList(draftInput?.value);
  const valid=()=>modifiers().length<=4&&modifiers().every(code=>/^[A-Z0-9]{2}$/.test(code))&&new Set(modifiers()).size===modifiers().length;
@@ -748,7 +752,7 @@ function mountVisitSignedHeldEditor(dialog,node,{claimId,current,ctx,panels}){
   const {source,draft,portal_url}=record;
   const original=visitSignedHeldModifierList(source.line.modifiers);
   const entered=draft?.modifiers||original;
-  const reviewed=!!draft?.reviewed_at,changed=!!draft&&!same(original,entered);
+  const reviewed=!!draft?.reviewed_at,changed=!same(original,entered);
   const label=entered.length?entered.join(', '):'None';
   const related=source.related_lines?.map(line=>[line.code,line.description].filter(Boolean).join(' · ')).join(', ');
   let portal;
@@ -761,26 +765,27 @@ function mountVisitSignedHeldEditor(dialog,node,{claimId,current,ctx,panels}){
     <div><dt>Original modifiers</dt><dd>${esc(original.join(', ')||'None')}</dd></div>
     ${related?`<div><dt>Related procedure</dt><dd>${esc(related)}</dd></div>`:''}
    </dl>
-   ${reviewing||reviewed?`<div class="signed-claim-stage">
-    <h4>${reviewed?'Continue in Claim.MD':'Review the correction'}</h4>
+   ${procedure?`<details class="signed-claim-disclosure"><summary>Signed procedure note</summary><p class="held-signed-procedure">${esc(procedure)}</p></details>`:''}
+   ${reviewed?`<div class="signed-claim-stage">
+    <h4>Continue in Claim.MD</h4>
     <dl class="signed-claim-stage-facts"><div><dt>Claim.MD claim ID</dt><dd>${esc(source.external_claim_id)}</dd></div><div><dt>Updated modifiers</dt><dd>${esc(label)}</dd></div></dl>
-    ${reviewed?`<p>Apply these modifiers to the existing held claim in Claim.MD, then submit it there. SunCharts will record the next status from Claim.MD.</p>
-     ${portal?`<a class="button primary" href="${esc(portal.href)}" target="_blank" rel="noopener noreferrer">Continue in Claim.MD</a>`:''}`:
-      '<p>Confirm these modifiers agree with the signed note and payer requirements.</p><button type="button" class="primary" data-held-confirm>Confirm correction</button>'}
+    <p>Apply these modifiers to the existing held claim in Claim.MD, then submit it there. SunCharts will record the next status from Claim.MD.</p>
+    ${portal?`<a class="button primary" href="${esc(portal.href)}" target="_blank" rel="noopener noreferrer">Continue in Claim.MD</a>`:''}
    </div>`:
     `<div data-claim-modifier-picker="${esc(source.line.code)}">
      <p class="muted" id="held-modifier-help">Review XS if the signed note documents separate structures and the payer accepts XS. Consider 59 if the note supports a distinct service, no more specific modifier applies, and the payer permits it.</p>
      <label>Modifiers<input name="modifiers" data-held-modifiers value="${esc(entered.join(' '))}" placeholder="None" aria-describedby="held-modifier-help"></label>
      <div class="modifier-options" data-modifier-options></div>
      </div>
-     <button type="button" class="primary" data-held-review${changed?'':' disabled'}>Review correction</button>`}
-   <button type="button" data-held-back>${reviewing&&!reviewed?'Back to modifiers':'Back to claim'}</button>
+     <p class="muted">Confirm that the selected modifiers agree with the signed note and payer requirements.</p>
+     <button type="button" class="primary" data-held-confirm${changed?'':' disabled'}>Confirm correction</button>`}
+   <button type="button" data-held-back>Back to claim</button>
    <p role="status" data-held-save-status></p>`;
   draftInput=section.querySelector('[data-held-modifiers]');status=section.querySelector('[data-held-save-status]');
   draftInput?.addEventListener('input',()=>{
    clearTimeout(timer);
-   const review=section.querySelector('[data-held-review]');
-   review.disabled=!valid()||same(modifiers(),original);
+   const review=section.querySelector('[data-held-confirm]');
+   review.disabled=!!reviewWork||!valid()||same(modifiers(),original);
    status.textContent=valid()?'':'Enter up to four different two-character modifiers separated by spaces.';
    if(valid()){
     modifierOptionsRender(draftInput.closest('[data-claim-modifier-picker]'));
@@ -791,6 +796,7 @@ function mountVisitSignedHeldEditor(dialog,node,{claimId,current,ctx,panels}){
   (section.querySelector('[data-modifier-toggle]')||section.querySelector('h3')).focus({preventScroll:true});
  };
  const close=async()=>{
+  if(reviewWork)return false;
   if(!dirty()&&!work)return true;
   if(!valid()){status.textContent='Enter up to four different two-character modifiers separated by spaces.';draftInput.focus();return false;}
   if(!await save())return false;
@@ -800,14 +806,22 @@ function mountVisitSignedHeldEditor(dialog,node,{claimId,current,ctx,panels}){
   if(!current()||!visitCanCorrectHeldClaim(ctx)||!claimId||!line?.code||!Number.isInteger(line.index)||!section.hidden)return;
   section.hidden=false;
   section.innerHTML='<p role="status">Loading the held procedure…</p>';
-  sourceLine=line;record=null;reviewing=false;
+  sourceLine=line;record=null;procedure='';
   panelVisibility=panels.filter(Boolean).map(panel=>[panel,panel.hidden]);
   for(const [panel] of panelVisibility)panel.hidden=true;
   try{
+   const readProcedure=visitId&&patientId&&(typeof workspaceResourceAllowed!=='function'||workspaceResourceAllowed('clinical'))?
+    api('/api/v1/visits/'+encodeURIComponent(visitId)).then(visit=>{
+     if(current()&&visit.id===visitId&&visit.patient_id===patientId&&visit.status==='signed')procedure=String(visit.note?.procedure||'').trim();
+    }).catch(()=>{}):Promise.resolve();
    const next=await api(pathname);
    if(!current())return;
    if(!match(next))throw new Error('The clearinghouse response changed. Review the current response before making corrections.');
    record=next;version=next.claim_version;show();
+   void readProcedure.then(()=>{
+    if(!current()||section.hidden||record?.source.report_id!==next.source.report_id||!procedure||section.querySelector('.held-signed-procedure'))return;
+    section.querySelector('.signed-claim-stage-facts')?.insertAdjacentHTML('afterend',`<details class="signed-claim-disclosure"><summary>Signed procedure note</summary><p class="held-signed-procedure">${esc(procedure)}</p></details>`);
+   });
   }catch(error){
    if(current()){
     section.innerHTML='<p role="alert">'+esc(visitClaimErrorText(error))+'</p><button type="button" data-held-back>Back to claim</button>';
@@ -819,7 +833,6 @@ function mountVisitSignedHeldEditor(dialog,node,{claimId,current,ctx,panels}){
   if(!button||!current()||button.hasAttribute('data-modifier-toggle'))return;
   event.stopPropagation();
   if(button.hasAttribute('data-held-back')){
-   if(reviewing&&!record?.draft?.reviewed_at){reviewing=false;show();return;}
    void close().then(closed=>{
     if(!closed||!current())return;
     section.hidden=true;draftInput=null;
@@ -829,25 +842,21 @@ function mountVisitSignedHeldEditor(dialog,node,{claimId,current,ctx,panels}){
    return;
   }
   if(!event.isTrusted)return;
-  if(button.hasAttribute('data-held-review')){
+  if(button.hasAttribute('data-held-confirm')&&!reviewWork){
+   const reviewedModifiers=modifiers();
    button.disabled=true;
-   void close().then(saved=>{
-    if(!saved||!current()||same(record.draft?.modifiers||[],visitSignedHeldModifierList(record.source.line.modifiers)))return;
-    reviewing=true;show();
-   }).finally(()=>{if(button.isConnected)button.disabled=false;});
-  }
-  if(button.hasAttribute('data-held-confirm')){
-   button.disabled=true;
-   void api(pathname,'POST',{report_id:record.source.report_id,submission_id:record.source.submission_id,
-    line_index:sourceLine.index,modifiers:record.draft.modifiers,reviewed:true},version).then(next=>{
-    if(!current()||!match(next))return;
-    record=next;version=next.claim_version;show();
+   reviewWork=close().then(async saved=>{
+    if(!saved||!current()||!record.draft||!same(reviewedModifiers,record.draft.modifiers)||
+     same(reviewedModifiers,visitSignedHeldModifierList(record.source.line.modifiers)))return;
+    const next=await api(pathname,'POST',{report_id:record.source.report_id,submission_id:record.source.submission_id,
+     line_index:sourceLine.index,modifiers:reviewedModifiers,reviewed:true},version);
+    if(current()&&match(next)){record=next;version=next.claim_version;show();}
    }).catch(error=>{if(current())status.textContent=visitClaimErrorText(error);})
-    .finally(()=>{if(button.isConnected)button.disabled=false;});
+    .finally(()=>{reviewWork=null;if(button.isConnected)button.disabled=!valid()||same(modifiers(),visitSignedHeldModifierList(record.source.line.modifiers));});
   }
  });
  dialog.addEventListener('close',()=>clearTimeout(timer),{once:true});
- return {open,close,dirty:()=>dirty()||!!work,hasControl:button=>section.contains(button)};
+ return {open,close,dirty:()=>dirty()||!!work||!!reviewWork,hasControl:button=>section.contains(button)};
 }
 function visitOpenSignedClaimDetails(button,intent={}){
  const stored=encounterRevenueState.data?.summary,ctx=visitReviewContext(),person=selected,visit=typeof activeVisit==='undefined'?null:activeVisit?.id,identity=me;
@@ -871,7 +880,7 @@ function visitOpenSignedClaimDetails(button,intent={}){
  overview.setAttribute('aria-live','polite');
  let deliveryAttempt=visitHandoffEvidence(s),deliveryTimer,deliveryReading;
  const information=node.querySelector('[data-signed-claim-information]');
- const heldEditor=mountVisitSignedHeldEditor(dialog,node,{claimId,current,ctx,panels:[overview,information,activity,node.querySelector('[data-signed-claim-other]')]});
+ const heldEditor=mountVisitSignedHeldEditor(dialog,node,{claimId,current,ctx,visitId:visit,patientId:person,panels:[overview,information,activity,node.querySelector('[data-signed-claim-other]')]});
  let auth,input,authStatus,recovery,retry;
  const bindAuthorizationField=()=>{
   auth=overview.querySelector('[data-signed-claim-auth-field]');

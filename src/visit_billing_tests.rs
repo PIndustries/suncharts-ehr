@@ -3977,6 +3977,157 @@ async fn returned_claim_keeps_pending_insurance_and_disallows_denial_resolution(
 }
 
 #[tokio::test]
+async fn returned_claim_without_visible_reference_retains_payer_acceptance() {
+    let f = setup().await;
+    f.directory(true).await;
+    let (p, _, visit) = f.visit(true).await;
+    let (_, policy) = f
+        .coverage(p, "primary", "SYN-RETURNED-ACCEPTED", None)
+        .await;
+    let posted = f
+        .post(p, &f.charges(p, visit, Some(id(&policy)), 10000).await)
+        .await;
+    let account = id(&posted);
+    let claim = f.sent_claim(p, account).await;
+    let claim_id = id(&claim);
+    let path = format!("/api/v1/billing/claims/{claim_id}/actions");
+    let accepted = f.ok("POST", &path, json!({"action":"record_acceptance","reference":"SYN-ACCEPTED","payer_control_number":"SYN-PAYER-NUMBER","event_date":"2026-10-26","reason":"Synthetic payer acceptance"}), Some(version(&claim))).await;
+    f.ok("POST", &path, json!({"action":"record_rejection","reference":"SYN-RETURN","event_date":"2026-10-27","reason":"Synthetic return after acceptance"}), Some(version(&accepted))).await;
+
+    // Simulate a current clearinghouse record whose payer claim reference is unavailable.
+    // The conserved acceptance revision is still evidence for the existing submission.
+    sqlx::query("UPDATE ehr_claims SET payer_control_number='' WHERE tenant_id=$1 AND id=$2")
+        .bind(f.owner.tenant_id)
+        .bind(claim_id)
+        .execute(&f.db)
+        .await
+        .unwrap();
+    let summary = f.summary(&f.owner, p, visit).await;
+    assert_eq!(summary["claim"]["payer_acceptance_recorded"], true);
+    let list = f
+        .ok("GET", "/api/v1/billing/claims", Value::Null, None)
+        .await;
+    assert_eq!(list["items"][0]["id"], json!(claim_id));
+    assert_eq!(list["items"][0]["payer_acceptance_recorded"], true);
+    let detail = f
+        .ok(
+            "GET",
+            &format!("/api/v1/billing/claims/{claim_id}"),
+            Value::Null,
+            None,
+        )
+        .await;
+    assert_eq!(detail["resend"]["needs_payer_reference"], true);
+    assert!(detail["resend"]["frequency_code"].is_null());
+    let (status, result) = f.call(
+        &f.owner,
+        "POST",
+        &format!("/api/v1/patients/{p}/billing/accounts/{account}/claims"),
+        json!({"request_id":Uuid::new_v4(),"frequency":"original","parent_id":claim_id,"content":claim["content"],"reason":"Synthetic original resend attempt"}),
+        Some(version(&summary["account"])),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{result}");
+    assert!(
+        result
+            .to_string()
+            .contains("find the payer claim reference"),
+        "{result}"
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM ehr_claims WHERE tenant_id=$1")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn original_correction_draft_rechecks_parent_before_generating_or_queueing() {
+    let f = setup().await;
+    f.directory(true).await;
+    let (p, _, visit) = f.visit(true).await;
+    let (_, policy) = f.coverage(p, "primary", "SYN-LATE-ACCEPTANCE", None).await;
+    let posted = f
+        .post(p, &f.charges(p, visit, Some(id(&policy)), 10000).await)
+        .await;
+    let account = id(&posted);
+    let sent = f.sent_claim(p, account).await;
+    let prior = id(&sent);
+    f.ok("POST", &format!("/api/v1/billing/claims/{prior}/actions"),
+        json!({"action":"record_rejection","reference":"SYN-RETURN","event_date":"2026-10-27","reason":"Synthetic return"}),
+        Some(version(&sent))).await;
+    let correction = f.ok("POST", &format!("/api/v1/patients/{p}/billing/accounts/{account}/claims"),
+        json!({"request_id":Uuid::new_v4(),"frequency":"original","parent_id":prior,"content":sent["content"],"reason":"Synthetic original correction"}),
+        Some(version(&posted))).await;
+    let child = id(&correction);
+    let ready = f
+        .ok(
+            "POST",
+            &format!("/api/v1/billing/claims/{child}/actions"),
+            json!({"action":"ready","reason":"Review before payer response"}),
+            Some(version(&correction)),
+        )
+        .await;
+    let address = json!({"line1":"1 Synthetic Way","line2":"","city":"Austin","state":"TX","postal_code":"78701"});
+    let details = json!({"billing_address":address,"subscriber_address":address,"patient_address":address,"payer_address":address,"subscriber_given_name":"Avery","subscriber_family_name":"Synthetic","patient_sex":"U","subscriber_sex":"U","rendering_given_name":"Synthetic","rendering_family_name":"Clinician","billing_taxonomy":"208D00000X","filing_indicator":"CI","signature_on_file":true,"benefits_assigned":true,"release_authorized":true,"routine_professional_reviewed":true});
+    let partner = f.ok("POST","/api/v1/billing/clearinghouses",json!({"request_id":Uuid::new_v4(),"content":{"name":"Synthetic transport","active":true,"sender_qualifier":"ZZ","sender_id":"SYN-SEND","receiver_qualifier":"ZZ","receiver_id":"SYN-RECV","application_sender":"SYN-SEND","application_receiver":"SYN-RECV","submitter_name":"Synthetic Clinic","submitter_id":"SYN-CLINIC","receiver_name":"Synthetic Receiver","receiver_identifier":"SYN-R","contact_name":"Synthetic Contact","contact_phone":"5125550101","usage":"T","guide_reference":"Synthetic contract"},"reason":"Synthetic partner"}),None).await;
+    let generation = || json!({"request_id":Uuid::new_v4(),"partner_id":id(&partner),"partner_version":version(&partner),"details":details,"reason":"Synthetic request only"});
+    let generate_path = format!("/api/v1/billing/claims/{child}/837p");
+    let file = f
+        .ok("POST", &generate_path, generation(), Some(version(&ready)))
+        .await;
+
+    // A late payer reference arrives after the corrected original is prepared. Keep the old
+    // claim's terminal status because the account already has an active correction.
+    sqlx::query(
+        "UPDATE ehr_claims SET payer_control_number='SYN-LATE-PAYER' WHERE tenant_id=$1 AND id=$2",
+    )
+    .bind(f.owner.tenant_id)
+    .bind(prior)
+    .execute(&f.db)
+    .await
+    .unwrap();
+    let (status, response) = f
+        .call(
+            &f.owner,
+            "POST",
+            &generate_path,
+            generation(),
+            Some(version(&ready)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(
+        response.to_string().contains("previous claim"),
+        "{response}"
+    );
+    let (status, response) = f.call(&f.owner, "POST",
+        &format!("/api/v1/billing/submissions/{}/delivery",id(&file)),
+        json!({"request_id":Uuid::new_v4(),"route_key":"synthetic","reason":"Synthetic queue request"}),
+        Some(version(&file))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(
+        response.to_string().contains("previous claim"),
+        "{response}"
+    );
+    let mut tx = f.db.begin().await.unwrap();
+    let outgoing = crate::claims::claim_row(&mut tx, &f.owner, child)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::claims::claim_send_block(&mut tx, &f.owner, &outgoing)
+            .await
+            .unwrap(),
+        Some("prior_claim_response_changed_before_original_resend")
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        f.count("SELECT count(*) FROM edi_delivery_jobs WHERE tenant_id=$1")
+            .await,
+        0
+    );
+}
+
+#[tokio::test]
 async fn dead_ends_denial_writeoff_and_patient_balance_are_attributed_and_idempotent() {
     let f = setup().await;
     f.directory(true).await;

@@ -1013,6 +1013,113 @@ async fn posted_account(
     assert_eq!(status, 200, "{posted}");
     id
 }
+
+#[tokio::test]
+async fn late_insurance_blocks_new_linked_tenders_but_keeps_existing_receipts() {
+    let (pool, a, patient, appointment, state) = setup().await;
+    let account = posted_account(&pool, &a, patient, appointment, &state).await;
+    let billing_path = format!("/api/v1/patients/{patient}/billing");
+    let cash_path = format!("{billing_path}/copays");
+    let cash = json!({
+        "request_id":Uuid::new_v4(),"appointment_id":appointment,"coverage_id":null,
+        "amount_cents":1000,"method":"cash","reference":"","occurred_on":"2026-10-25",
+        "reason":"Synthetic cash received","received_confirmed":true
+    });
+    let receipt = rcm_ok(&state, &a, "POST", &cash_path, cash.clone(), None).await;
+    let payer = rcm_ok(
+        &state,
+        &a,
+        "POST",
+        "/api/v1/billing/payers",
+        json!({
+            "request_id":Uuid::new_v4(),"content":{"name":"Synthetic late payer",
+            "payer_code":"SYN-LATE","phone":"","address":"","active":true},
+            "reason":"Synthetic payer"
+        }),
+        None,
+    )
+    .await;
+    let coverage = rcm_ok(
+        &state,
+        &a,
+        "POST",
+        &format!("/api/v1/patients/{patient}/coverages"),
+        json!({
+            "request_id":Uuid::new_v4(),"content":{"payer_id":payer["id"],"priority":"primary",
+            "status":"active","member_id":"SYN-LATE-1","group_number":"","plan_name":"Synthetic plan",
+            "subscriber_name":"Avery Synthetic","subscriber_birth_date":"1990-01-01","relationship":"self",
+            "effective_date":"2026-01-01","end_date":null,"copay_cents":2500,"verification":"unverified","notes":""},
+            "reason":"Synthetic coverage added after posting"
+        }),
+        None,
+    )
+    .await;
+    let replay = rcm_ok(&state, &a, "POST", &cash_path, cash.clone(), None).await;
+    assert_eq!(replay["id"], receipt["id"]);
+    let mut new_cash = cash;
+    new_cash["request_id"] = json!(Uuid::new_v4());
+    let (status, message) = rcm_request(&state, &a, "POST", &cash_path, new_cash, None).await;
+    assert_eq!(status, 409);
+    assert!(message
+        .to_string()
+        .contains("insurance added after posting"));
+
+    let broker = FakeBroker::new(false);
+    let covered_request = || {
+        let mut request = input(false);
+        request.coverage_id = serde_json::from_value(coverage["id"].clone()).unwrap();
+        request
+    };
+    let blocked = create_with(
+        &pool,
+        &a,
+        patient,
+        appointment,
+        covered_request(),
+        "http://127.0.0.1:8099",
+        &broker,
+        policy(false),
+    )
+    .await;
+    assert!(
+        matches!(blocked, Err(Error::Conflict(message)) if message.contains("insurance added after posting"))
+    );
+    assert_eq!(broker.state.lock().unwrap().posts, 0);
+    assert_eq!(count(&pool, "copay_checkout_attempts").await, 0);
+    assert_eq!(count(&pool, "billing_copay_receipts").await, 1);
+    assert_eq!(count(&pool, "billing_entries").await, 1);
+
+    let path = format!("{billing_path}/accounts/{account}/coverage");
+    let choices = rcm_ok(&state, &a, "GET", &path, Value::Null, None).await;
+    let applied = rcm_ok(
+        &state,
+        &a,
+        "POST",
+        &path,
+        json!({
+            "request_id":Uuid::new_v4(),"coverage_id":coverage["id"],
+            "coverage_version":coverage["version"],"reason":"Review late insurance"
+        }),
+        choices["account_version"].as_i64(),
+    )
+    .await;
+    assert_eq!(applied["content"]["coverage_id"], coverage["id"]);
+    let operation = create_with(
+        &pool,
+        &a,
+        patient,
+        appointment,
+        covered_request(),
+        "http://127.0.0.1:8099",
+        &broker,
+        policy(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(operation.status, "open");
+    assert_eq!(broker.state.lock().unwrap().posts, 1);
+}
+
 #[tokio::test]
 async fn durable_checkout_recovers_lost_response_captures_once_and_reconciles_refunds() {
     let (pool, a, patient, appointment, state) = setup().await;

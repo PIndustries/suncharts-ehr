@@ -219,7 +219,7 @@ async function close(fixture){
   const correction=await signed.wait(()=>find('dialog[open] #billing-account-form[data-mode="correction"]'),'posted charges open as a correction');
   const save=find('dialog[open] [data-save-encounter-codes]');
   assert.equal(correction.dataset.autosave,'off');
-  assert.equal(save.textContent,'Save correction and close');
+  assert.equal(save.textContent,'Apply correction');
   assert.equal(correction.querySelector('[data-charge-copay]').textContent,'Self-pay');
   assert.doesNotMatch(correction.querySelector('[data-charge-pays]').textContent,/insurer|copay/i);
   const amount=correction.querySelector('[name="amount"]');

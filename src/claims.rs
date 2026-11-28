@@ -440,7 +440,17 @@ pub(crate) async fn claim_md_positions(
     if claims.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let rows: Vec<(Uuid, Value)> = sqlx::query_as("SELECT q.claim_id,jsonb_build_object('needs_correction',coalesce(w.reason=$3,false),'correction',CASE WHEN coalesce(w.reason=$3,false) THEN jsonb_build_object('message',w.message,'at',w.at) ELSE NULL END,'received_at',ack.at,'acknowledged',q.status='submitted' AND coalesce(r.event,'')='claimmd_received' AND m.messages IS NULL AND NOT coalesce(w.reason=$3,false)) FROM (SELECT c.tenant_id,c.id AS claim_id,c.status FROM ehr_claims c WHERE c.tenant_id=$1 AND c.id=ANY($2)) q LEFT JOIN LATERAL (SELECT cr.reason,cr.evidence->>'message' AS message,cr.created_at AS at FROM claim_revisions cr WHERE cr.tenant_id=q.tenant_id AND cr.claim_id=q.claim_id AND cr.evidence->>'evidence_origin'='claimmd_status_feed' AND cr.reason IN ($3,$4) ORDER BY cr.version DESC LIMIT 1) w ON true LEFT JOIN LATERAL (SELECT re.evidence->>'event' AS event FROM claim_revisions re WHERE re.tenant_id=q.tenant_id AND re.claim_id=q.claim_id AND re.evidence->>'event' IN ('claimmd_received','claimmd_payer_acceptance','claimmd_rejection') ORDER BY re.version DESC LIMIT 1) r ON true LEFT JOIN LATERAL (SELECT re.created_at AS at FROM claim_revisions re WHERE re.tenant_id=q.tenant_id AND re.claim_id=q.claim_id AND re.evidence->>'event'='claimmd_received' ORDER BY re.version DESC LIMIT 1) ack ON true LEFT JOIN LATERAL (SELECT 1 AS messages FROM claim_revisions mu WHERE mu.tenant_id=q.tenant_id AND mu.claim_id=q.claim_id AND (mu.evidence->>'event' IN ('claimmd_payer_acceptance','claimmd_rejection','claimmd_correction_settled') OR mu.evidence->>'action' IN ('record_acceptance','record_rejection','record_void','void_draft'))) m ON true")
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as("SELECT q.claim_id,jsonb_build_object('needs_correction',coalesce(w.reason=$3,false),'correction',CASE WHEN coalesce(w.reason=$3,false) THEN jsonb_build_object('message',w.message,'at',w.at) ELSE NULL END,'received_at',ack.at,'payer_acceptance_recorded',
+            q.status IN ('accepted','adjudicated') OR btrim(q.payer_control_number)<>'' OR EXISTS(
+                SELECT 1 FROM claim_revisions history
+                WHERE (history.tenant_id,history.claim_id)=(q.tenant_id,q.claim_id)
+                  AND (history.snapshot->>'status' IN ('accepted','adjudicated')
+                    OR btrim(coalesce(history.snapshot->>'payer_control_number',''))<>''
+                    OR history.evidence->>'action'='record_acceptance')
+            ) OR EXISTS(
+                SELECT 1 FROM edi_submissions s
+                WHERE (s.tenant_id,s.claim_id)=(q.tenant_id,q.claim_id) AND s.payer_outcome='accepted'
+            ),'acknowledged',q.status='submitted' AND coalesce(r.event,'')='claimmd_received' AND m.messages IS NULL AND NOT coalesce(w.reason=$3,false)) FROM (SELECT c.tenant_id,c.id AS claim_id,c.status,c.payer_control_number FROM ehr_claims c WHERE c.tenant_id=$1 AND c.id=ANY($2)) q LEFT JOIN LATERAL (SELECT cr.reason,cr.evidence->>'message' AS message,cr.created_at AS at FROM claim_revisions cr WHERE cr.tenant_id=q.tenant_id AND cr.claim_id=q.claim_id AND cr.evidence->>'evidence_origin'='claimmd_status_feed' AND cr.reason IN ($3,$4) ORDER BY cr.version DESC LIMIT 1) w ON true LEFT JOIN LATERAL (SELECT re.evidence->>'event' AS event FROM claim_revisions re WHERE re.tenant_id=q.tenant_id AND re.claim_id=q.claim_id AND re.evidence->>'event' IN ('claimmd_received','claimmd_payer_acceptance','claimmd_rejection') ORDER BY re.version DESC LIMIT 1) r ON true LEFT JOIN LATERAL (SELECT re.created_at AS at FROM claim_revisions re WHERE re.tenant_id=q.tenant_id AND re.claim_id=q.claim_id AND re.evidence->>'event'='claimmd_received' ORDER BY re.version DESC LIMIT 1) ack ON true LEFT JOIN LATERAL (SELECT 1 AS messages FROM claim_revisions mu WHERE mu.tenant_id=q.tenant_id AND mu.claim_id=q.claim_id AND (mu.evidence->>'event' IN ('claimmd_payer_acceptance','claimmd_rejection','claimmd_correction_settled') OR mu.evidence->>'action' IN ('record_acceptance','record_rejection','record_void','void_draft'))) m ON true")
         .bind(tenant)
         .bind(claims)
         .bind(CLAIMMD_WARNING_REASON)
@@ -987,6 +997,7 @@ async fn claims(
                 row["canceled_claim_recovery"] = json!(recovery);
             }
             if let Some(position) = positions.remove(&id) {
+                row["payer_acceptance_recorded"] = position["payer_acceptance_recorded"].clone();
                 row["claimmd_position"] = position;
             }
             if let Some(handoff) = handoffs.remove(&id) {
@@ -1267,17 +1278,62 @@ pub(crate) async fn bluecard_send_is_current(
         .is_some_and(|payer| payer.follows_route(&prior, home) && *route == payer.route(home)))
 }
 
-pub(crate) async fn require_current_bluecard_send(
+async fn payer_acceptance_recorded(
+    tx: &mut Transaction<'_, Postgres>,
+    a: &Actor,
+    id: Uuid,
+) -> Result<bool> {
+    Ok(claim_md_positions(tx, a.tenant_id, &[id])
+        .await?
+        .get(&id)
+        .is_some_and(|position| position["payer_acceptance_recorded"] == true))
+}
+
+const BLUECARD_CHANGED: &str = "bluecard_routing_or_prior_payer_evidence_changed";
+const PARENT_RESPONSE_CHANGED: &str = "prior_claim_response_changed_before_original_resend";
+
+/// An original correction may leave only while the linked rejection is still the current
+/// evidence. The same check runs before generating, queueing and transmitting the packet.
+pub(crate) async fn claim_send_block(
+    tx: &mut Transaction<'_, Postgres>,
+    a: &Actor,
+    claim: &Claim,
+) -> Result<Option<&'static str>> {
+    if claim.snapshot.get("claim_routing").is_some() {
+        return Ok((!bluecard_send_is_current(tx, a, claim).await?).then_some(BLUECARD_CHANGED));
+    }
+    let Some(parent_id) = claim.parent_id.filter(|_| {
+        claim.frequency == "original" && !claim.snapshot["coordination_of_benefits"].is_object()
+    }) else {
+        return Ok(None);
+    };
+    let parent = claim_row(tx, a, parent_id).await?;
+    if parent.patient_id != claim.patient_id
+        || parent.account_id != claim.account_id
+        || parent.payer_id != claim.payer_id
+        || parent.status != "rejected"
+        || !parent.payer_control_number.trim().is_empty()
+        || payer_acceptance_recorded(tx, a, parent.id).await?
+    {
+        return Ok(Some(PARENT_RESPONSE_CHANGED));
+    }
+    Ok(None)
+}
+
+pub(crate) async fn require_current_claim_send(
     tx: &mut Transaction<'_, Postgres>,
     a: &Actor,
     claim: &Claim,
 ) -> Result<()> {
-    if !bluecard_send_is_current(tx, a, claim).await? {
-        return Err(Error::Conflict(
+    match claim_send_block(tx, a, claim).await? {
+        Some(BLUECARD_CHANGED) => Err(Error::Conflict(
             "BlueCard routing or payer response changed. Review the original claim before sending.",
-        ));
+        )),
+        Some(_) => Err(Error::Conflict(
+            "The previous claim’s payer status changed. Review the original claim before sending.",
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 async fn create_claim(
@@ -1403,6 +1459,11 @@ async fn create_claim(
             {
                 return Err(Error::Conflict(
                     "original resubmission requires a linked rejected claim without a payer control number",
+                ));
+            }
+            if payer_acceptance_recorded(&mut tx, &a, parent).await? {
+                return Err(Error::Conflict(
+                    "payer acceptance is recorded; find the payer claim reference before preparing a replacement",
                 ));
             }
         }
@@ -1640,8 +1701,10 @@ async fn claim_detail(
     tx.commit().await?;
     let transport = clearinghouse_transport(db(&s)?, a.tenant_id, artifact_generated).await?;
     let (frequency, frequency_code) = claim_resend_plan_for(&payer_control);
+    let needs_payer_reference =
+        payer_control.trim().is_empty() && claimmd_position["payer_acceptance_recorded"] == true;
     let mut detail = json!({"claim":c,"preflight_issues":issues,"submission_issues":submission_issues,"can_confirm_self_policyholder":can_confirm_self_policyholder,"can_return_to_draft":can_return_to_draft,"transport":transport,"submission_defaults":submission_defaults,"tracking":tracking,
-            "resend":{"frequency":frequency,"frequency_code":frequency_code,"payer_control_number":payer_control},
+            "resend":{"frequency":(!needs_payer_reference).then_some(frequency),"frequency_code":(!needs_payer_reference).then_some(frequency_code),"payer_control_number":payer_control,"needs_payer_reference":needs_payer_reference},
             "claimmd_position":claimmd_position,
             "canceled_claim_recovery":canceled_claim_recovery,
             "responses":{"revisions":responses,"feed":feed}});
@@ -2423,7 +2486,7 @@ async fn claim_action_versioned(
         ("ready", "draft") => {
             crate::claim_cob::require_outbound(&c)?;
             crate::claim_cob::validate_current(&mut tx, &a, &c).await?;
-            require_current_bluecard_send(&mut tx, &a, &c).await?;
+            require_current_claim_send(&mut tx, &a, &c).await?;
             // Complete any still-empty detail field from current records before the preflight
             // gate, under the tenant lock this transaction already holds. A refill bumps the
             // version, so re-check optimistic concurrency: a person whose copy is now stale

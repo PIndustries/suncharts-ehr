@@ -31,11 +31,15 @@ function encounterTimelineSteps(summary,visit,appointment){
  }
  add('note','Note signed',signed?encounterTimelineTime(visit?.signed_at):'',signed);
  add('charges',posted?'Charges posted':'Charges',s&&s.charges_cents!=null?encounterTimelineMoney(s.charges_cents)+(s.account?.status==='draft'?' (not posted)':''):'',posted);
- let sentDetail='',insurerDone=false,claimDone=false;
+ let insurerDone=false;
  if(insured){
   const sent=['waiting','received','answered','denied'].includes(i.status)&&!encounterTimelineClaimFix.includes(state)&&state!=='claim_cancelled';
-  claimDone=sent;
-  add('claim',state==='claim_rejected'?'Claim returned':state==='denied'?'Payer denial':'Claim sent',sent?(i.sent_on?encounterTimelineDay(i.sent_on):''):'',sent);
+  const fallback={fix_claim:'Claim needs details',send_claim:'Ready for claim review',prepare_claim:'Preparing claim',
+   claimmd_received:'Claim.MD received',claimmd_correction:'Held by Claim.MD',claim_cancelled:'Claim cancelled',
+   claim_rejected:'Claim returned',denied:'Payer denial',correct_claim:'Charges changed after sending'};
+  const evidence=typeof visitBillingClaimState==='function'&&s.claim?.status?visitBillingClaimState(s.claim):'';
+  const label=['fix_claim','correct_claim','claim_cancelled','claimmd_correction','claimmd_received'].includes(state)?fallback[state]:evidence||fallback[state]||(sent?'Claim sent':'Insurance claim');
+  add('claim',label,sent&&i.sent_on?encounterTimelineDay(i.sent_on):'',sent);
   insurerDone=i.status==='answered'&&pending<=0&&unassigned<=0&&!['post_response','review_response'].includes(state);
   add('insurer','Insurer payment',insurerDone?(Number(i.paid_cents)>0?`${encounterTimelineMoney(i.paid_cents)} posted`:'Response posted'):pending>0&&posted?`${encounterTimelineMoney(pending)} pending`:'',insurerDone);
  }

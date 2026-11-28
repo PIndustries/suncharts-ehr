@@ -102,6 +102,19 @@ function claimProblemWorklistReason(message){
   const characters=Array.from(text);
   return characters.length>160?`${characters.slice(0,159).join('').trimEnd()}…`:text;
 }
+function claimSubmitterApproval(claim,detail={}){
+ if(claim?.status!=='rejected')return null;
+ const message=detail.responses?.feed?.find(entry=>entry.message)?.message||
+  [...(detail.tracking?.reports||[])].reverse().find(report=>report.evidence?.message?.status==='R')?.evidence?.message?.message||
+  detail.responses?.revisions?.find(entry=>entry.message)?.message||'';
+ if(!claimProblemIncludesAny(String(message).toLowerCase(),claimProblemPhrases.submitter_approval))return null;
+ const payer=claim.snapshot?.account?.coverage_snapshot?.payer?.content||{};
+ const route=claim.snapshot?.claim_routing;
+ const destination=route?.kind==='bluecard_local'?route:payer;
+ const content=claim.content||{};
+ return {message,payerid:destination.payer_code,payerName:destination.payer_name||destination.name,
+  prov_npi:content.billing_npi,prov_name_l:content.billing_provider_name,prov_taxid:content.tax_id};
+}
 function claimProblemMemberId(claim){return claimProblemText(claimProblemCoverage(claim).member_id);}
 // True when the claim on screen really carries data — the draft-claim case, where nothing has
 // been filled in yet, must not be reported as a blank member ID.
@@ -176,18 +189,24 @@ const claimProblemRecognisers=[
   }}
 ];
 
-// How the corrected claim goes back out. A claim the payer already took (their claim number is on
-// it) must go back as a replacement, code 7, referring to that number. One the clearinghouse
-// bounced before the payer took it on goes back as a new claim, code 1. This is the same rule the
-// 837P builder and the server's own linked-claim checks apply.
-function claimResendPlan(claim){
+// Absence of a payer reference is not proof that a payer never accepted the claim.
+function claimPayerAcceptanceRecorded(claim,detail={}){
+  return claim?.payer_acceptance_recorded===true||detail?.claimmd_position?.payer_acceptance_recorded===true||
+    claim?.claimmd_position?.payer_acceptance_recorded===true||['accepted','adjudicated','denied'].includes(claim?.status)||
+    Boolean(claimProblemText(claim?.payer_control_number));
+}
+function claimResendPlan(claim,detail={}){
   const payerControl=claimProblemText(claim?.payer_control_number);
   if(payerControl){
     return{kind:'replacement',code:'7',frequency:'replacement',payerControlNumber:payerControl,
       words:`The payer took this claim and gave it claim number ${payerControl}, so the corrected claim goes back as a replacement (code 7) that refers to that number.`};
   }
+  if(claimPayerAcceptanceRecorded(claim,detail)){
+    return{kind:'review',code:'',frequency:'',payerControlNumber:'',
+      words:'Payer acceptance is on file. Find the payer claim reference on the existing attempt before preparing a replacement.'};
+  }
   return{kind:'new',code:'1',frequency:'original',payerControlNumber:'',
-    words:'The clearinghouse sent this claim back before the payer took it on, so nothing is on file with them. It goes back as a new claim (code 1) once the problem is put right.'};
+    words:'The recorded return is before payer acceptance. The corrected claim goes back as a new claim (code 1).'};
 }
 
 // Every response text that travels with the claim, in the order staff would read it.
@@ -227,6 +246,7 @@ function claimProblemReport(claim,detail={}){
   // a "fix and resend" box would promise a button that cannot exist.
   if(claim.crossover_tracking_only===true||claimProblemObject(claim.snapshot?.coordination_of_benefits).crossover)return null;
   const evidence=claimProblemEvidenceText(claimProblemSources(claim,detail));
+  const resend=claimResendPlan(claim,detail);
   const problems=[];
   for(const recogniser of claimProblemRecognisers){
     let words='';
@@ -236,7 +256,7 @@ function claimProblemReport(claim,detail={}){
     if(problems.length===2)break;
   }
   if(!problems.length){
-    problems.push({key:'unrecognised',field:'',words:'We could not match this answer to a fix we know. The message is shown below exactly as it came in. Open the claim, put right whatever the answer names, and send it again — or leave it and ask the insurer.'});
+    problems.push({key:'unrecognised',field:'',words:resend.kind==='review'?'The payer response is shown below. Check the existing claim before sending anything else.':'We could not match this answer to a fix we know. The message is shown below exactly as it came in. Open the claim, put right whatever the answer names, and send it again — or leave it and ask the insurer.'});
   }
   const field=problems.map(problem=>problem.field).find(name=>name&&claimProblemFields[name])||'';
   return{
@@ -245,7 +265,7 @@ function claimProblemReport(claim,detail={}){
     field,
     fieldLabel:claimProblemFields[field]?.name||'',
     words:problems.map(problem=>problem.words).join(' '),
-    resend:claimResendPlan(claim),
+    resend,
     note:'Nothing here stops you: you can save what you have and come back, or send it as it stands once you have checked it.'
   };
 }
@@ -258,9 +278,12 @@ function claimProblemBoxMarkup(report,raw='',claimId='',reviewLocalBlue=false){
   const sentences=report.problems.map(words=>`<p>${esc(words)}</p>`).join('');
   const target=report.field?` data-claim-fix-field="${esc(report.field)}"`:'';
   const claim=claimId?` data-claim-fix-claim="${esc(claimId)}"`:'';
-  const action=reviewLocalBlue?'Review local Blue routing':'Fix and resend';
-  const next=reviewLocalBlue?'Check whether the insurance card says to send this visit to the local Blue plan.':report.resend.words;
-  return `<section class="claim-problem-box" data-claim-problem-box aria-label="Why it came back"><h3>Why it came back</h3>${sentences}<p class="muted">${esc(next)}</p><button type="button" class="primary" data-claim-fix-resend${reviewLocalBlue?' data-claim-local-blue':''}${target}${claim}>${esc(action)}</button>${reviewLocalBlue?'':`<p class="muted">${esc(report.note)}</p>`}${raw?`<details class="amendment"><summary>The message as it came in</summary><p>${esc(raw)}</p></details>`:''}</section>`;
+  const needReference=report.resend.kind==='review';
+  const localBlue=reviewLocalBlue&&!needReference;
+  const action=needReference?'Review status and responses':localBlue?'Review local Blue routing':'Fix and resend';
+  const actionAttrs=needReference?'data-claimmd-review-response':`data-claim-fix-resend${localBlue?' data-claim-local-blue':''}${target}${claim}`;
+  const next=localBlue?'Check whether the insurance card says to send this visit to the local Blue plan.':report.resend.words;
+  return `<section class="claim-problem-box" data-claim-problem-box aria-label="Why it came back"><h3>Why it came back</h3>${sentences}<p class="muted">${esc(next)}</p><button type="button" class="primary" ${actionAttrs}>${esc(action)}</button>${localBlue||needReference?'':`<p class="muted">${esc(report.note)}</p>`}${raw?`<details class="amendment"><summary>The message as it came in</summary><p>${esc(raw)}</p></details>`:''}</section>`;
 }
 
 // The fix target: what box to focus, where else the fix belongs, what to tell staff, and how the
@@ -281,4 +304,4 @@ function claimFixPlan(claim,field){
   return{focus:known.input||'',open:'',where:'',notice:'',resend:plan};
 }
 
-if(typeof module!=='undefined'&&module.exports)module.exports={claimProblemReport,claimResendPlan,claimProblemBoxMarkup,claimFixPlan,claimProblemText,claimProblemFields,claimProblemPhrases};
+if(typeof module!=='undefined'&&module.exports)module.exports={claimProblemReport,claimPayerAcceptanceRecorded,claimResendPlan,claimProblemBoxMarkup,claimFixPlan,claimProblemText,claimProblemFields,claimProblemPhrases};
