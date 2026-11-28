@@ -2342,7 +2342,7 @@ function encounterSavedCodes(visit,account){
 }
 function encounterCodesDraftState(body){
  const charges=body.querySelector('#billing-account-form');
- if(charges&&!charges.dataset.draftReadOnly){
+ if(charges?.querySelector('#billing-charge-lines')&&!charges.dataset.draftReadOnly){
   for(const row of chargeLiveRows(charges)){
    const missing=chargeRowUnsavable(row);
    if(!missing)continue;
