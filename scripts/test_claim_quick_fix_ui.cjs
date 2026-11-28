@@ -53,6 +53,11 @@ assert.doesNotMatch(confirmation,/Save and check again|name="subscriber_address"
 const uncertain=ctx.claimMissingMarkup(drawerIssues,policyholderClaim,{},true);
 assert.match(uncertain,/data-claim-insurance/);
 assert.doesNotMatch(uncertain,/data-confirm-self-policyholder|name="subscriber_address"|name="subscriber_birth_date"/);
+const zipIssue={field:'subscriber_address',part:'postal_code',message:'Policy holder’s address needs a valid ZIP code for electronic submission.'};
+const zip=ctx.claimMissingMarkup(ctx.claimMissingGroupsFor([zipIssue]),policyholderClaim,{submission_issues:[zipIssue],submission_defaults:{subscriber_address:{line1:'1 Synthetic Way',city:'Austin',state:'TX'}}},true);
+assert.match(zip,/name="subscriber_postal_code"/);
+assert.match(zip,/1 Synthetic Way, Austin, TX/);
+assert.doesNotMatch(zip,/name="subscriber_address"/);
 const fields=(values)=>Object.entries(values).map(([name,value])=>({name,value,required:name!=='address_line2',validity:{valid:!!value||name==='address_line2'}}));
 const values={subscriber_address:'',billing_npi:'1234567893',address_line1:'1 Synthetic Way',address_line2:'',address_city:'',address_region:'TX',address_postal_code:'78701'};
 assert.deepEqual({...ctx.claimQuickFixChanges({elements:fields(values)},values,{})},{billing_npi:'1234567893'},'complete fields autosave without waiting for a different incomplete field or address');

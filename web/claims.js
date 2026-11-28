@@ -585,6 +585,7 @@ function claimMissingFocusFields(buckets){
 // box is saved on this claim. A diagnosis needs the charge lines, so it stays on Edit claim.
 const claimQuickFixInputs=['patient_address','subscriber_address','subscriber_birth_date','billing_provider_name','tax_id','billing_npi','rendering_npi','billing_address','place_of_service'];
 const claimQuickAddressInputs=['address_line1','address_line2','address_city','address_region','address_postal_code'];
+const claimQuickPostalFields={subscriber_postal_code:'subscriber_address',billing_postal_code:'billing_address'};
 function claimQuickFixIssues(claim,detail,autoSave){
  const preflight=Array.isArray(detail.preflight_issues)?detail.preflight_issues.filter(Boolean):[];
  if(!autoSave||!claimQuickFixable(claim))return preflight;
@@ -595,7 +596,8 @@ function claimQuickFixChanges(form,values,baseline){
  const fields=Array.from(form.elements).filter(field=>field.name&&field.validity);
  const changed=name=>String(values[name]??'').trim()!==String(baseline[name]??'').trim();
  const result={};
- for(const field of fields)if(claimQuickFixInputs.includes(field.name)&&field.value.trim()&&field.validity.valid&&changed(field.name))result[field.name]=field.value;
+ for(const field of fields)if((claimQuickFixInputs.includes(field.name)||Object.hasOwn(claimQuickPostalFields,field.name))&&
+  field.value.trim()&&field.validity.valid&&changed(field.name))result[field.name]=field.value;
  const address=fields.filter(field=>claimQuickAddressInputs.includes(field.name));
  if(address.length===claimQuickAddressInputs.length&&address.every(field=>field.validity.valid)&&
   address.some(field=>changed(field.name))&&address.filter(field=>field.required).every(field=>field.value.trim())){
@@ -610,22 +612,33 @@ function claimMissingGroupMarkup(group,bucket,inline=new Set()){
  return `<li data-missing-group="${group.key}"><b>${esc(group.label)}</b><ul>${items.map(item=>`<li>${esc(item.words)}</li>`).join('')}</ul><button type="button" ${group.attribute}>${esc(group.action)}</button></li>`;
 }
 function claimOwnPolicy(claim){return claim?.snapshot?.account?.coverage_snapshot?.coverage?.content?.relationship==='self';}
-function claimQuickFixMarkup(claim,inputs,canConfirmSelf=false,address,inline=false){
+function claimQuickFixMarkup(claim,inputs,canConfirmSelf=false,address,inline=false,detail={}){
  if(!inputs.size&&!canConfirmSelf)return '';
  const v=claim.content||{},own=claimOwnPolicy(claim),box=(name,label,value='',extra='')=>`<label>${esc(label)}<input name="${name}" value="${esc(value)}" ${extra}></label>`;
  const parts=[];
+ const postalPart=name=>inline&&detail.submission_issues?.some(issue=>issue.field===name&&issue.part==='postal_code')&&
+  !detail.submission_issues.some(issue=>issue.field===name&&issue.part!=='postal_code')?detail.submission_defaults?.[name]:null;
+ const postalPattern='required inputmode="numeric" pattern="[0-9]{5}(-?[0-9]{4})?" maxlength="10" autocomplete="postal-code"';
+ const postalBox=(field,name,label)=>{
+  const saved=postalPart(field);
+  return saved?.line1&&saved.city&&saved.state?`<fieldset><legend>${esc(label)}</legend><p class="muted">${esc([saved.line1,saved.line2,saved.city,saved.state].filter(Boolean).join(', '))}</p>${box(name,'ZIP code','',postalPattern)}</fieldset>`:'';
+ };
  if(canConfirmSelf){
   const formatted=address?[address.line1,address.line2,address.city,[address.state,address.postal_code].filter(Boolean).join(' ')].filter(Boolean).join(', '):'';
   parts.push(`<section class="mapping-notice"><p>${inline?'Confirm the policy holder first. If it’s the patient, the claim will use their address and date of birth on file.':'The policy holder matches the patient’s name and date of birth. Confirm the patient is the policy holder and their address on file is correct for this claim.'}</p>${formatted?`<p><b>${esc(formatted)}</b></p>`:''}<button type="button" ${inline?'class="primary" ':''}data-confirm-self-policyholder>${inline?'Patient is the policy holder':'Confirm and update claim'}</button>${inline?'<button type="button" class="text-button" data-claim-insurance>Other policy holder</button>':''}</section>`);
  }
- if(inputs.has('patient_address'))parts.push(`<fieldset><legend>Patient address <small>saved to the patient's chart</small></legend><div class="claim-quick-grid">${box('address_line1','Street',address?.line1,'required maxlength="200" autocomplete="off"')}${box('address_line2','Apt, suite (optional)',address?.line2,'maxlength="200" autocomplete="off"')}${box('address_city','City',address?.city,'required maxlength="100" autocomplete="off"')}${box('address_region','State',address?.state,'required maxlength="2" pattern="[A-Za-z]{2}" title="Two letters, for example TX" autocomplete="off"')}${box('address_postal_code','ZIP',address?.postal_code,'required inputmode="numeric" pattern="[0-9]{5}(-?[0-9]{4})?" title="5 or 9 digits" autocomplete="off"')}</div></fieldset>`);
+ if(inputs.has('patient_address')){
+  const postal=postalBox('patient_address','address_postal_code','Patient address');
+  if(postal)parts.push(postal+[['address_line1',address.line1],['address_line2',address.line2],['address_city',address.city],['address_region',address.state]].map(([name,value])=>`<input type="hidden" name="${name}" value="${esc(value||'')}">`).join(''));
+  else parts.push(`<fieldset><legend>Patient address <small>saved to the patient's chart</small></legend><div class="claim-quick-grid">${box('address_line1','Street',address?.line1,'required maxlength="200" autocomplete="off"')}${box('address_line2','Apt, suite (optional)',address?.line2,'maxlength="200" autocomplete="off"')}${box('address_city','City',address?.city,'required maxlength="100" autocomplete="off"')}${box('address_region','State',address?.state,'required maxlength="2" pattern="[A-Za-z]{2}" title="Two letters, for example TX" autocomplete="off"')}${box('address_postal_code','ZIP',address?.postal_code,postalPattern)}</div></fieldset>`);
+ }
  if(inputs.has('subscriber_address')){
   if(own&&inputs.has('patient_address'))parts.push('<p class="muted">The patient is the policy holder, so the address above is used for the policy holder too.</p>');
-  else parts.push(box('subscriber_address',"Policy holder's address (street, city, state, ZIP)",own?v.patient_address:v.subscriber_address,'required maxlength="1000"'));
+  else parts.push(postalBox('subscriber_address','subscriber_postal_code',"Policy holder's address")||box('subscriber_address',"Policy holder's address (street, city, state, ZIP)",own?v.patient_address:v.subscriber_address,'required maxlength="1000"'));
  }
  if(inputs.has('subscriber_birth_date'))parts.push(box('subscriber_birth_date',"Policy holder's date of birth",v.subscriber_birth_date||(own?claim.snapshot?.patient?.birth_date:'')||'',`type="date" required max="${localIsoDate()}"`));
  for(const [name,label,extra] of [['billing_provider_name','Billing provider name','maxlength="60"'],['tax_id','Practice tax ID (9 digits)','inputmode="numeric" pattern="[0-9]{2}-?[0-9]{7}"'],['billing_npi','Billing NPI (10 digits)','inputmode="numeric" pattern="[0-9]{10}"'],['rendering_npi','Rendering NPI (10 digits)','inputmode="numeric" pattern="[0-9]{10}"'],['billing_address','Billing address','maxlength="1000"'],['place_of_service','Place of service (2 digits, 11 = office)','inputmode="numeric" pattern="[0-9]{2}"']])
-  if(inputs.has(name))parts.push(box(name,label,v[name],`required ${extra}`));
+  if(inputs.has(name))parts.push((name==='billing_address'&&postalBox('billing_address','billing_postal_code',label))||box(name,label,v[name],`required ${extra}`));
  return `<form id="claim-quick-fix" class="claim-quick-fix" data-claim="${esc(claim.id)}" data-claim-version="${esc(claim.version)}"${inline?' data-claim-autosave novalidate':' hidden'}>${parts.join('')}${inline?'<p class="muted claim-save-status" role="status" data-claim-save-status></p><button type="submit" data-claim-save-retry hidden>Retry saving</button>':`<div class="actions">${inputs.size?'<button type="submit" class="primary">Save and check again</button>':''}<button type="button" data-claim-quick-fix-cancel>Cancel</button></div>`}</form>`;
 }
 function claimMissingMarkup(buckets,claim,detail={},autoSave=false){
@@ -639,7 +652,7 @@ function claimMissingMarkup(buckets,claim,detail={},autoSave=false){
   if(canConfirmSelf){inline.add('subscriber_relationship');inputs.clear();}
  }
  const lines=claimMissingGroups.map(group=>claimMissingGroupMarkup(group,buckets[group.key],inline)).join('');
- const form=fixable?claimQuickFixMarkup(claim,inputs,canConfirmSelf,detail.submission_defaults?.patient_address,autoSave):'';
+ const form=fixable?claimQuickFixMarkup(claim,inputs,canConfirmSelf,detail.submission_defaults?.patient_address,autoSave,detail):'';
  if(!lines&&!form)return '';
  const inlineWords=form?Object.values(buckets||{}).flatMap(bucket=>(bucket.items||[]).filter(item=>inline.has(item.input)).map(item=>item.words)):[];
  const view=!autoSave&&(inlineWords.length||canConfirmSelf)?`<div class="claim-quick-view" data-claim-quick-view>${inlineWords.length?`<ul>${inlineWords.map(words=>`<li>${esc(words)}</li>`).join('')}</ul>`:''}<button type="button" class="primary" data-claim-quick-fix-open>Fix here</button></div>`:'';
@@ -655,7 +668,7 @@ async function saveClaimQuickFix(form,edits){
  const focused=edits&&typeof document!=='undefined'&&form.contains?.(document.activeElement)?document.activeElement.name:'';
  controls.forEach(control=>{control.disabled=true;});
  try{
-  const savedClaim=(await api(`${claimsBase}/${claim.id}`)).claim;
+  const savedDetail=await api(`${claimsBase}/${claim.id}`),savedClaim=savedDetail.claim;
   requireClaimContext(context,savedClaim);
   if(savedClaim.id!==claim.id||savedClaim.version!==Number(form.dataset.claimVersion)||savedClaim.status!=='draft')throw new Error('The claim changed. Reopen it to review the current values.');
   if('address_line1' in data){
@@ -676,6 +689,12 @@ async function saveClaimQuickFix(form,edits){
   for(const name of claimQuickFixInputs)if(name in data&&String(data[name]).trim()!==String(content[name]??'').trim()){
    if(edits&&content[name]!==savedClaim.content[name])throw new Error('The claim changed. Reopen it to review the current values.');
    changed[name]=name==='subscriber_birth_date'?(data[name]||null):String(data[name]).trim();
+  }
+  for(const [input,field] of Object.entries(claimQuickPostalFields))if(input in data){
+   const saved=savedDetail.submission_defaults?.[field];
+   if(!saved?.line1||!saved.city||!saved.state||content[field]!==savedClaim.content[field])
+    throw new Error('The address changed. Reopen the claim to review the current address.');
+   changed[field]=[saved.line1,saved.line2,saved.city,`${saved.state} ${data[input].trim()}`].filter(Boolean).join(', ');
   }
   const saved=Object.keys(changed).length?await api(`${claimsBase}/${claim.id}`,'PUT',{content:{...content,...changed},reason:'Filled in on the claim page'},fresh.version):fresh;
   if(!claimContextCurrent(context)||claimCurrent?.id!==claim.id)return;
@@ -1367,7 +1386,7 @@ function claimPanelAnchor(host){
 }
 function claimSubmitterApprovalMarkup(approval,claim,report,reviewLocalBlue){
  const canOpen=typeof me!=='undefined'&&me?.role==='owner'&&billingWrite();
- const canRetry=billingWrite()&&report?.resend?.kind!=='review'&&(!claimLocalBlueDestination(claim)||reviewLocalBlue);
+ const canRetry=billingWrite()&&!!report?.resend&&report.resend.kind!=='review'&&(!claimLocalBlueDestination(claim)||reviewLocalBlue);
  const fact=(label,value)=>value?`<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`:'';
  const payer=[approval.payerName,approval.payerid].filter(Boolean).join(' · ');
  return `<section class="claim-problem-box" aria-label="Submitter approval"><h3>Submitter approval required</h3>
@@ -1440,7 +1459,8 @@ async function showClaim(id,{historyOnly=false,loadActivity=true,quiet=false}={}
   if(loadActivity&&!context.historyOnly&&typeof showClaimMdClaimActivity==='function')await showClaimMdClaimActivity(claim);
   if(!current())return;
   if(!context.savedActivityOnly&&!(context.drawer&&['draft','ready'].includes(claim.status)))claimProgressToHead(claimWorkspaceHost(context));
-  if(claimContextCurrent(context)&&context?.kind!=='encounter')claimDetailTabs(claimWorkspaceHost(context));
+  if(claimContextCurrent(context)&&context?.kind!=='encounter'&&!(context.drawer&&['draft','ready'].includes(claim.status)))
+   claimDetailTabs(claimWorkspaceHost(context));
   if(typeof registerAutoRefresh==='function'){if(!context.historyOnly&&['submitted','accepted','adjudicated'].includes(claim.status)&&claimContextCurrent(context)&&context.kind==='worklist')registerClaimDetailAutoRefresh();else unregisterAutoRefresh('claim-status');}
  return d;
 }
