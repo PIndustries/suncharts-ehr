@@ -4041,6 +4041,91 @@ async fn returned_claim_without_visible_reference_retains_payer_acceptance() {
 }
 
 #[tokio::test]
+async fn original_correction_draft_rechecks_parent_before_generating_or_queueing() {
+    let f = setup().await;
+    f.directory(true).await;
+    let (p, _, visit) = f.visit(true).await;
+    let (_, policy) = f.coverage(p, "primary", "SYN-LATE-ACCEPTANCE", None).await;
+    let posted = f
+        .post(p, &f.charges(p, visit, Some(id(&policy)), 10000).await)
+        .await;
+    let account = id(&posted);
+    let sent = f.sent_claim(p, account).await;
+    let prior = id(&sent);
+    f.ok("POST", &format!("/api/v1/billing/claims/{prior}/actions"),
+        json!({"action":"record_rejection","reference":"SYN-RETURN","event_date":"2026-10-27","reason":"Synthetic return"}),
+        Some(version(&sent))).await;
+    let correction = f.ok("POST", &format!("/api/v1/patients/{p}/billing/accounts/{account}/claims"),
+        json!({"request_id":Uuid::new_v4(),"frequency":"original","parent_id":prior,"content":sent["content"],"reason":"Synthetic original correction"}),
+        Some(version(&posted))).await;
+    let child = id(&correction);
+    let ready = f
+        .ok(
+            "POST",
+            &format!("/api/v1/billing/claims/{child}/actions"),
+            json!({"action":"ready","reason":"Review before payer response"}),
+            Some(version(&correction)),
+        )
+        .await;
+    let address = json!({"line1":"1 Synthetic Way","line2":"","city":"Austin","state":"TX","postal_code":"78701"});
+    let details = json!({"billing_address":address,"subscriber_address":address,"patient_address":address,"payer_address":address,"subscriber_given_name":"Avery","subscriber_family_name":"Synthetic","patient_sex":"U","subscriber_sex":"U","rendering_given_name":"Synthetic","rendering_family_name":"Clinician","billing_taxonomy":"208D00000X","filing_indicator":"CI","signature_on_file":true,"benefits_assigned":true,"release_authorized":true,"routine_professional_reviewed":true});
+    let partner = f.ok("POST","/api/v1/billing/clearinghouses",json!({"request_id":Uuid::new_v4(),"content":{"name":"Synthetic transport","active":true,"sender_qualifier":"ZZ","sender_id":"SYN-SEND","receiver_qualifier":"ZZ","receiver_id":"SYN-RECV","application_sender":"SYN-SEND","application_receiver":"SYN-RECV","submitter_name":"Synthetic Clinic","submitter_id":"SYN-CLINIC","receiver_name":"Synthetic Receiver","receiver_identifier":"SYN-R","contact_name":"Synthetic Contact","contact_phone":"5125550101","usage":"T","guide_reference":"Synthetic contract"},"reason":"Synthetic partner"}),None).await;
+    let generation = || json!({"request_id":Uuid::new_v4(),"partner_id":id(&partner),"partner_version":version(&partner),"details":details,"reason":"Synthetic request only"});
+    let generate_path = format!("/api/v1/billing/claims/{child}/837p");
+    let file = f
+        .ok("POST", &generate_path, generation(), Some(version(&ready)))
+        .await;
+
+    // A late response arrived after the replacement original was prepared. The user can still
+    // inspect the file, but even an already prepared packet cannot proceed to delivery.
+    sqlx::query("UPDATE ehr_claims SET status='accepted',payer_control_number='SYN-LATE-PAYER' WHERE tenant_id=$1 AND id=$2")
+        .bind(f.owner.tenant_id)
+        .bind(prior)
+        .execute(&f.db)
+        .await
+        .unwrap();
+    let (status, response) = f
+        .call(
+            &f.owner,
+            "POST",
+            &generate_path,
+            generation(),
+            Some(version(&ready)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(
+        response.to_string().contains("previous claim"),
+        "{response}"
+    );
+    let (status, response) = f.call(&f.owner, "POST",
+        &format!("/api/v1/billing/submissions/{}/delivery",id(&file)),
+        json!({"request_id":Uuid::new_v4(),"route_key":"synthetic","reason":"Synthetic queue request"}),
+        Some(version(&file))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(
+        response.to_string().contains("previous claim"),
+        "{response}"
+    );
+    let mut tx = f.db.begin().await.unwrap();
+    let outgoing = crate::claims::claim_row(&mut tx, &f.owner, child)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::claims::claim_send_block(&mut tx, &f.owner, &outgoing)
+            .await
+            .unwrap(),
+        Some("prior_claim_response_changed_before_original_resend")
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        f.count("SELECT count(*) FROM edi_delivery_jobs WHERE tenant_id=$1")
+            .await,
+        0
+    );
+}
+
+#[tokio::test]
 async fn dead_ends_denial_writeoff_and_patient_balance_are_attributed_and_idempotent() {
     let f = setup().await;
     f.directory(true).await;

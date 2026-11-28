@@ -1278,17 +1278,62 @@ pub(crate) async fn bluecard_send_is_current(
         .is_some_and(|payer| payer.follows_route(&prior, home) && *route == payer.route(home)))
 }
 
-pub(crate) async fn require_current_bluecard_send(
+async fn payer_acceptance_recorded(
+    tx: &mut Transaction<'_, Postgres>,
+    a: &Actor,
+    id: Uuid,
+) -> Result<bool> {
+    Ok(claim_md_positions(tx, a.tenant_id, &[id])
+        .await?
+        .get(&id)
+        .is_some_and(|position| position["payer_acceptance_recorded"] == true))
+}
+
+const BLUECARD_CHANGED: &str = "bluecard_routing_or_prior_payer_evidence_changed";
+const PARENT_RESPONSE_CHANGED: &str = "prior_claim_response_changed_before_original_resend";
+
+/// An original correction may leave only while the linked rejection is still the current
+/// evidence. The same check runs before generating, queueing and transmitting the packet.
+pub(crate) async fn claim_send_block(
+    tx: &mut Transaction<'_, Postgres>,
+    a: &Actor,
+    claim: &Claim,
+) -> Result<Option<&'static str>> {
+    if claim.snapshot.get("claim_routing").is_some() {
+        return Ok((!bluecard_send_is_current(tx, a, claim).await?).then_some(BLUECARD_CHANGED));
+    }
+    let Some(parent_id) = claim.parent_id.filter(|_| {
+        claim.frequency == "original" && !claim.snapshot["coordination_of_benefits"].is_object()
+    }) else {
+        return Ok(None);
+    };
+    let parent = claim_row(tx, a, parent_id).await?;
+    if parent.patient_id != claim.patient_id
+        || parent.account_id != claim.account_id
+        || parent.payer_id != claim.payer_id
+        || parent.status != "rejected"
+        || !parent.payer_control_number.trim().is_empty()
+        || payer_acceptance_recorded(tx, a, parent.id).await?
+    {
+        return Ok(Some(PARENT_RESPONSE_CHANGED));
+    }
+    Ok(None)
+}
+
+pub(crate) async fn require_current_claim_send(
     tx: &mut Transaction<'_, Postgres>,
     a: &Actor,
     claim: &Claim,
 ) -> Result<()> {
-    if !bluecard_send_is_current(tx, a, claim).await? {
-        return Err(Error::Conflict(
+    match claim_send_block(tx, a, claim).await? {
+        Some(BLUECARD_CHANGED) => Err(Error::Conflict(
             "BlueCard routing or payer response changed. Review the original claim before sending.",
-        ));
+        )),
+        Some(_) => Err(Error::Conflict(
+            "The previous claim’s payer status changed. Review the original claim before sending.",
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 async fn create_claim(
@@ -1416,11 +1461,7 @@ async fn create_claim(
                     "original resubmission requires a linked rejected claim without a payer control number",
                 ));
             }
-            let prior_position = claim_md_positions(&mut tx, a.tenant_id, &[parent]).await?;
-            if prior_position
-                .get(&parent)
-                .is_some_and(|position| position["payer_acceptance_recorded"] == true)
-            {
+            if payer_acceptance_recorded(&mut tx, &a, parent).await? {
                 return Err(Error::Conflict(
                     "payer acceptance is recorded; find the payer claim reference before preparing a replacement",
                 ));
@@ -2445,7 +2486,7 @@ async fn claim_action_versioned(
         ("ready", "draft") => {
             crate::claim_cob::require_outbound(&c)?;
             crate::claim_cob::validate_current(&mut tx, &a, &c).await?;
-            require_current_bluecard_send(&mut tx, &a, &c).await?;
+            require_current_claim_send(&mut tx, &a, &c).await?;
             // Complete any still-empty detail field from current records before the preflight
             // gate, under the tenant lock this transaction already holds. A refill bumps the
             // version, so re-check optimistic concurrency: a person whose copy is now stale
