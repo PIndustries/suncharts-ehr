@@ -22,14 +22,17 @@ function collapseClaimAdvancedPanels(){
   provider.before(details);details.append(summary,provider);
  }
 }
-async function loadEdiOptionalPanels(generation){
+async function loadEdiOptionalPanels(generation,onLoaded){
  try{await showDeliveryPanels();}catch{ediWorkspaceWarning(generation,'Delivery and acknowledgment details are temporarily unavailable. You can still set up the clearinghouse.');}
  if(!ediWorkspaceCurrent(generation))return;
  if(typeof showClaimMdExtended==='function')try{await showClaimMdExtended();}catch{ediWorkspaceWarning(generation,'More clearinghouse activity is temporarily unavailable. You can still set up the clearinghouse.');}
  collapseClaimAdvancedPanels();
- if(ediWorkspaceCurrent(generation))$('edi-optional-loading')?.remove();
+ if(ediWorkspaceCurrent(generation)){
+  $('edi-optional-loading')?.remove();
+  onLoaded?.();
+ }
 }
-async function showEdiWorkspace(after,guard){
+async function showEdiWorkspace(after,guard,afterOptionalLoaded){
  if(guard&&!guard())return false;
  const generation=++ediWorkspaceGeneration;
  showTool('Claim lifecycle');
@@ -76,7 +79,7 @@ async function showEdiWorkspace(after,guard){
   $('edi-automation').insertAdjacentHTML('beforeend','<section id="edi-optional-loading" class="billing-section"><p class="muted">Loading delivery, acknowledgment and account activity…</p></section>');
   // The account connection and submission queue are usable now. Optional provider history must
   // never keep the global navigation lock active or replace a populated workspace with a blank page.
-  void loadEdiOptionalPanels(generation);
+  void loadEdiOptionalPanels(generation,()=>{if(!guard||guard())afterOptionalLoaded?.();});
  }
  if(ediWorkspaceCurrent(generation))registerEdiAutoRefresh(generation);
  return ediWorkspaceCurrent(generation)&&(!guard||guard());

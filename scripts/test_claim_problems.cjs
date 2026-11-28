@@ -27,6 +27,12 @@ function cameBack({memberId='SYN-MEMBER-1',status='rejected',payerControlNumber=
    responses:{revisions:recorded?[{version:3,action:'record_rejection',reason:recorded}]:[],feed:feed?[{status:'R',sender:'SYN-CLEARINGHOUSE',message:feed,received_at:'2026-11-08'}]:[]}}};
 }
 const report=(options)=>{const {claim,detail}=cameBack(options);return claimProblemReport(claim,detail);};
+const approvalMessage='Code 496 - Submitter not approved for electronic claim submissions on behalf of this entity. Billing Provider';
+const approval=cameBack({feed:approvalMessage});
+assert.equal(context.claimSubmitterApproval(approval.claim,approval.detail).prov_npi,content.billing_npi);
+assert.equal(context.claimSubmitterApproval(approval.claim,approval.detail).payerid,'SYN-PAYER');
+const payerCorrection=cameBack({feed:'2377 Invalid Subscriber ID',message:approvalMessage});
+assert.equal(context.claimSubmitterApproval(payerCorrection.claim,payerCorrection.detail),null,'only the latest matched return can start an enrollment review');
 
 // Not a claim that came back: nothing is shown at all.
 for(const status of ['draft','ready','submitted','accepted','adjudicated','void']){

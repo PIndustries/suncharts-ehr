@@ -835,6 +835,10 @@ dialog.encounter-codes-dialog[open]{display:flex;flex-direction:column}
 .signed-claim-reviewed-facts dt{font-size:var(--fs-sm);color:var(--muted)}
 .signed-claim-reviewed-facts dd{margin:0}
 .signed-claim-attestation{font-size:var(--fs-sm);margin:12px 0 0}
+.signed-claim-dialog .claim-send-footer{position:sticky;bottom:0;z-index:1;padding:12px 0;background:var(--surface);border-top:1px solid var(--line)}
+.claim-send-footer .actions{margin:8px 0 0;justify-content:flex-end}
+.claim-send-footer .review-ack{font-size:var(--fs-sm)}
+.held-signed-procedure{white-space:pre-wrap;max-height:15rem;overflow:auto}
 .signed-claim-inline-fix{display:grid;gap:6px}
 .signed-claim-inline-fix p,.signed-claim-inline-fix button{margin:0}
 .signed-claim-inline-fix button{justify-self:start}

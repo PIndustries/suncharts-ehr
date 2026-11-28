@@ -102,6 +102,19 @@ function claimProblemWorklistReason(message){
   const characters=Array.from(text);
   return characters.length>160?`${characters.slice(0,159).join('').trimEnd()}…`:text;
 }
+function claimSubmitterApproval(claim,detail={}){
+ if(claim?.status!=='rejected')return null;
+ const message=detail.responses?.feed?.find(entry=>entry.message)?.message||
+  [...(detail.tracking?.reports||[])].reverse().find(report=>report.evidence?.message?.status==='R')?.evidence?.message?.message||
+  detail.responses?.revisions?.find(entry=>entry.message)?.message||'';
+ if(!claimProblemIncludesAny(String(message).toLowerCase(),claimProblemPhrases.submitter_approval))return null;
+ const payer=claim.snapshot?.account?.coverage_snapshot?.payer?.content||{};
+ const route=claim.snapshot?.claim_routing;
+ const destination=route?.kind==='bluecard_local'?route:payer;
+ const content=claim.content||{};
+ return {message,payerid:destination.payer_code,payerName:destination.payer_name||destination.name,
+  prov_npi:content.billing_npi,prov_name_l:content.billing_provider_name,prov_taxid:content.tax_id};
+}
 function claimProblemMemberId(claim){return claimProblemText(claimProblemCoverage(claim).member_id);}
 // True when the claim on screen really carries data — the draft-claim case, where nothing has
 // been filled in yet, must not be reported as a blank member ID.

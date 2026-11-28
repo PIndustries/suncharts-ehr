@@ -10,6 +10,10 @@
 .claim-primary-buttons{display:flex;flex-wrap:wrap;gap:.5rem}
 .claim-primary-side{display:grid;align-content:start;gap:.3rem;padding:.85rem 1rem;border:1px solid var(--line,#d4dfe4);border-radius:.5rem;background:var(--surface-soft,#f8fafb);font-size:var(--fs-sm)}
 .claim-primary-side p{margin:0}
+.claim-primary-drawer{grid-template-columns:1fr;gap:.5rem;margin:.75rem 0}
+.claim-primary-form{font-size:var(--fs-sm)}
+.claim-primary-form summary{cursor:pointer;font-weight:600;padding:.35rem 0}
+.claim-primary-form[open]>div{padding:.3rem 0}
 .claim-primary-extra,.claim-primary-download,.claim-primary-parent{grid-column:1/-1;margin:0}
 .claim-primary-extra{display:flex;flex-wrap:wrap;gap:.5rem}
 .claim-connection-note{margin:.2rem 0 0;padding:.5rem .7rem;border-left:3px solid var(--line,#c7d3d9);background:var(--surface-soft,#f8fafb);font-size:var(--fs-sm)}
@@ -35,6 +39,9 @@
 .claim-quick-fix input{width:100%;box-sizing:border-box}
 .claim-quick-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1.2fr) minmax(0,1.2fr) minmax(0,.6fr) minmax(0,.8fr);gap:.5rem}
 .claim-quick-fix .actions{margin:0}
+.claim-quick-fix .claim-save-status{margin:0;font-size:var(--fs-sm)}
+.claim-quick-fix .claim-save-status:empty{display:none}
+.claim-quick-fix [data-claim-save-retry]{justify-self:start}
 @media(max-width:760px){.claim-quick-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
 @media(max-width:760px){.claim-missing>ul>li{grid-template-columns:1fr;gap:.25rem}}
 

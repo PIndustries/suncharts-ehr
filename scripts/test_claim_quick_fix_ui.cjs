@@ -15,7 +15,7 @@ const ctx={esc,Date,Object,String,Set,Array,JSON,Promise,FormData:class{construc
  claimContextSnapshot:()=>({kind:'worklist'}),claimContextCurrent:()=>true,requireClaimContext(){},notice:m=>{noticed=m;},
  refreshClaimInContext:async id=>{refreshed=id;},showClaim:async id=>{refreshed=id;},document:{addEventListener(){}}};
 vm.createContext(ctx);vm.runInContext(fs.readFileSync('web/display-format.js','utf8'),ctx);
-vm.runInContext(source.slice(start,end)+';this.claimMissingGroupsFor=claimMissingGroupsFor;this.claimMissingMarkup=claimMissingMarkup;this.saveClaimQuickFix=saveClaimQuickFix;this.setCurrent=c=>{claimCurrent=c;};this.confirmClaimSelfPolicyholder=confirmClaimSelfPolicyholder;this.setDetail=(c,d)=>{claimDetailOnScreen={claimId:c.id,detail:d};};',ctx);
+vm.runInContext(source.slice(start,end)+';this.claimMissingGroupsFor=claimMissingGroupsFor;this.claimMissingMarkup=claimMissingMarkup;this.claimQuickFixChanges=claimQuickFixChanges;this.saveClaimQuickFix=saveClaimQuickFix;this.setCurrent=c=>{claimCurrent=c;};this.confirmClaimSelfPolicyholder=confirmClaimSelfPolicyholder;this.setDetail=(c,d)=>{claimDetailOnScreen={claimId:c.id,detail:d};};',ctx);
 const issues=['Patient address is required','Subscriber address is required','Subscriber date of birth is required','Insurer name can only use plain letters, numbers and basic punctuation (no long dashes, accents or curly quotes), 1 to 60 characters'];
 const claim={id:'claim-1',patient_id:'patient-1',status:'draft',version:3,content:{patient_address:'',subscriber_address:'',subscriber_birth_date:null,place_of_service:'11',notes:''},
  snapshot:{patient:{birth_date:'1980-02-03'},account:{coverage_snapshot:{coverage:{content:{relationship:'self'}}}}}};
@@ -45,6 +45,21 @@ const policyholderIssues=ctx.claimMissingGroupsFor(['Policy holder relationship 
 assert.doesNotMatch(ctx.claimMissingMarkup(policyholderIssues,policyholderClaim),/data-confirm-self-policyholder/);
 assert.match(ctx.claimMissingMarkup(policyholderIssues,policyholderClaim,{can_confirm_self_policyholder:true}),/data-confirm-self-policyholder>Confirm and update claim/);
 assert.doesNotMatch(ctx.claimMissingMarkup(policyholderIssues,{...policyholderClaim,status:'ready'},{can_confirm_self_policyholder:true}),/data-confirm-self-policyholder/);
+const drawerIssues=ctx.claimMissingGroupsFor(['Subscriber address is required','Policy holder relationship must be confirmed','Subscriber date of birth is required']);
+const confirmation=ctx.claimMissingMarkup(drawerIssues,policyholderClaim,{can_confirm_self_policyholder:true},true);
+assert.match(confirmation,/data-claim-autosave/);
+assert.match(confirmation,/data-confirm-self-policyholder>Patient is the policy holder/);
+assert.doesNotMatch(confirmation,/Save and check again|name="subscriber_address"|name="subscriber_birth_date"/);
+const uncertain=ctx.claimMissingMarkup(drawerIssues,policyholderClaim,{},true);
+assert.match(uncertain,/data-claim-insurance/);
+assert.doesNotMatch(uncertain,/data-confirm-self-policyholder|name="subscriber_address"|name="subscriber_birth_date"/);
+const fields=(values)=>Object.entries(values).map(([name,value])=>({name,value,required:name!=='address_line2',validity:{valid:!!value||name==='address_line2'}}));
+const values={subscriber_address:'',billing_npi:'1234567893',address_line1:'1 Synthetic Way',address_line2:'',address_city:'',address_region:'TX',address_postal_code:'78701'};
+assert.deepEqual({...ctx.claimQuickFixChanges({elements:fields(values)},values,{})},{billing_npi:'1234567893'},'complete fields autosave without waiting for a different incomplete field or address');
+const complete={...values,address_city:'Austin',subscriber_address:'2 Synthetic Way, Austin, TX 78701'};
+assert.deepEqual({...ctx.claimQuickFixChanges({elements:fields(complete)},complete,{billing_npi:complete.billing_npi})},
+ {subscriber_address:complete.subscriber_address,address_line1:complete.address_line1,address_line2:'',address_city:'Austin',address_region:'TX',address_postal_code:'78701'},
+ 'the patient address is written together and unchanged claim fields are omitted');
 (async()=>{
  // Saving: address to the chart (keeping the rest of the contact profile), then the claim is read
  // again and only what is still empty or changed is saved on it, at the version just read.
