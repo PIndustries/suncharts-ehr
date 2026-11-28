@@ -4076,14 +4076,16 @@ async fn original_correction_draft_rechecks_parent_before_generating_or_queueing
         .ok("POST", &generate_path, generation(), Some(version(&ready)))
         .await;
 
-    // A late response arrived after the replacement original was prepared. The user can still
-    // inspect the file, but even an already prepared packet cannot proceed to delivery.
-    sqlx::query("UPDATE ehr_claims SET status='accepted',payer_control_number='SYN-LATE-PAYER' WHERE tenant_id=$1 AND id=$2")
-        .bind(f.owner.tenant_id)
-        .bind(prior)
-        .execute(&f.db)
-        .await
-        .unwrap();
+    // A late payer reference arrives after the corrected original is prepared. Keep the old
+    // claim's terminal status because the account already has an active correction.
+    sqlx::query(
+        "UPDATE ehr_claims SET payer_control_number='SYN-LATE-PAYER' WHERE tenant_id=$1 AND id=$2",
+    )
+    .bind(f.owner.tenant_id)
+    .bind(prior)
+    .execute(&f.db)
+    .await
+    .unwrap();
     let (status, response) = f
         .call(
             &f.owner,
