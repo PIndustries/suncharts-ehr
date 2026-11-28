@@ -1071,7 +1071,7 @@ function undoChargeRemoval(form){
 // typed in yet stops nothing.
 function chargeRowUnsavable(row){
  const code=(row.querySelector('[name="code"]')?.value||'').trim(),description=chargeLineDescription(row).trim(),amount=chargeRowAmount(row);
- if(!code&&!description&&amount==null)return '';
+ if(!code&&!description&&amount==null&&!row.dataset?.chargePersisted)return '';
  return !code?'add the procedure code':!description?'add what this service was':amount==null?'add the amount':'';
 }
 // The lines that are complete enough to keep are saved straight away; a line still missing
@@ -1129,11 +1129,19 @@ async function saveChargeTableRequest(form){
  const identity=me,patient=selected,editing=!!form.dataset.id,correction=form.dataset.mode==='correction';
  const visit=typeof activeVisit==='undefined'?null:activeVisit?.id;
  const current=()=>form.isConnected&&me===identity&&selected===patient&&(typeof activeVisit==='undefined'?null:activeVisit?.id)===visit;
+ // The API replaces the full list. An incomplete edit to a saved line must never
+ // remove that line from the account while other rows save.
+ if(chargeLiveRows(form).some(row=>row.dataset?.chargePersisted&&chargeRowUnsavable(row))){
+  renderChargeRowProblems(form);setChargeStatus(form,'waiting',chargeTableWaiting(form));return;
+ }
  const sending=chargeRowsToSend(form);
  if(!sending.length){renderChargeRowProblems(form);const missing=chargeTableWaiting(form);if(missing)setChargeStatus(form,'waiting',missing);return;}
  const version=Number(form.dataset.version),body=chargeDraftBody(form),detailsRevision=form.dataset.codesDetailsChanged;
  const draftKey=form.dataset.draftKey,submittedTable=billingChargeLiveSignature(form);
  body.content.lines=sending.map(chargeRowValue);
+ if(sending.length<chargeLiveRows(form).length&&!detailsRevision&&chargeTableSignature(body.content)===billingChargeBaselines.get(form)){
+  renderChargeRowProblems(form);setChargeStatus(form,'waiting',chargeTableWaiting(form));return;
+ }
  const submittedLines=body.content.lines.map(chargeLineSignature);
  const submittedQueries=sending.map(row=>row.querySelector('[name="procedure"]')?.value);
  form.dataset.chargeSaving='true';delete form.dataset.chargeSavedAt;
@@ -1169,7 +1177,9 @@ async function saveChargeTableRequest(form){
  // A response may normalize codes or quantities. Apply it only to the rows that still match the submission.
  if(lines.length===sending.length)lines.forEach((line,index)=>{
   const row=sending[index];
-  if(row.isConnected!==false&&!chargeRowRemoved(row)&&!queryChanged(row,index)&&chargeRowSignature(row)===submittedLines[index]&&chargeLineSignature(line)!==submittedLines[index])renderChargeRowReplacement(form,row,line);
+  if(row.isConnected===false)return;
+  row.dataset.chargePersisted='true';
+  if(!chargeRowRemoved(row)&&!queryChanged(row,index)&&chargeRowSignature(row)===submittedLines[index]&&chargeLineSignature(line)!==submittedLines[index])renderChargeRowReplacement(form,row,line);
  });
  else if(!editedDuringSave&&!chargeTableWaiting(form))renderChargeTableRows(form,lines);
  chargeTableTotals(form);
@@ -1241,6 +1251,7 @@ function renderChargeTableRows(form,lines){
  const body=chargeRowTable(form);if(!body)return;
  for(const row of chargeLiveRows(form))chargeRowMemoryCache.delete(row);
  body.innerHTML=lines.map((l,index)=>chargeRow(l,form.dataset.compact==='true',chargeLineKey(l,index))).join('');
+ for(const row of chargeLiveRows(form))row.dataset.chargePersisted='true';
  chargeRowCaptureAll(form);
  chargeTableTotals(form);
 }
@@ -1250,6 +1261,7 @@ function renderChargeRowReplacement(form,row,line){
  const holder=document.createElement('tbody');
  holder.innerHTML=chargeRow(line,form.dataset.compact==='true',row.getAttribute?.('data-charge-key')||'');
  const fresh=holder.firstElementChild;if(!fresh)return;
+ if(row.dataset?.chargePersisted)fresh.dataset.chargePersisted='true';
  const active=document.activeElement,focused=active&&row.contains(active);
  row.replaceWith(fresh);
  if(focused&&typeof fresh.querySelector==='function'){const name=active.getAttribute?.('name');const again=(name?fresh.querySelector(`[name="${name}"]`):null)||fresh.querySelector('[name="code"]');if(typeof again?.focus==='function')again.focus({preventScroll:true});}
@@ -1814,6 +1826,7 @@ function accountEditor(a,m,encounterContext=false,options={}){
   const usesVisitDiagnoses=$('visit-page-host')?.contains?.(billingEditorHost())&&typeof encounterDiagnosesHost==='function';
   openBillingEditor(`${compact&&!usesVisitDiagnoses&&typeof renderVisitDiagnoses==='function'?chargeDiagnosisSectionMarkup():''}<form id="billing-account-form"${sourceLines} data-compact="${compact}" data-self-pay="${selfPay}" data-charge-encounter-visit="${encounterContext?esc(v.visit_id):''}" data-id="${a?.id||''}" data-version="${a?.version||''}" data-request="${crypto.randomUUID()}" data-source="${m?.source_history_id||''}" data-mode="${correcting?'correction':'draft'}"><h3>${a?(correcting?'Correct posted charges':'Edit draft charges'):m?'Reconcile source billing to draft':'Charges for this encounter'}</h3>${sourceNotice(m)}${chargeFormBody}${m?`<label class="review-ack"><input type="checkbox" name="verified" required> I verified the source visit, charges, fee basis, diagnoses and prior payment history. This creates a draft only.</label>${billingField('reason','Reason for this reconciliation','','text',1000,true)}<div class="actions"><button class="primary" type="submit">Create draft charges</button><button type="button" data-cancel-billing>Cancel</button></div>`:correcting?`<div class="actions"><button type="button" class="primary" data-save-charge-correction>Save changes</button><button type="button" data-cancel-billing>Cancel</button></div>`:''}</form>`);
   const form=$('billing-account-form');if(form){form.dataset.patient=selected;form.dataset.draftKey=billingChargeKey(a?.id,m?.source_history_id,v.visit_id);form.dataset.autosave=m||correcting?'off':'on';
+  for(const row of chargeLiveRows(form).slice(0,a?.content?.lines?.length||0))row.dataset.chargePersisted='true';
   // Filled in from the earlier visit, or the blank line the table always starts with: the rows
   // are decided here, once, after this screen was opened and after any retained edits came back.
   chargeProposeAfterRender(form,proposal);

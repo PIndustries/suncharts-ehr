@@ -2339,6 +2339,31 @@ function encounterSavedCodes(visit,account){
  const diagnoses=known?.patientId===selected?known.diagnoses:evidence?.diagnoses||visit.diagnoses;
  return {diagnoses,lines:account?.content?.lines||evidence?.lines||[]};
 }
+function encounterCodesDraftState(body){
+ const charges=body.querySelector('#billing-account-form');
+ if(charges&&!charges.dataset.draftReadOnly){
+  for(const row of chargeLiveRows(charges)){
+   const missing=chargeRowUnsavable(row);
+   if(!missing)continue;
+   const code=row.querySelector('[name="code"]')?.value.trim();
+   if(missing==='add the amount')return {text:code?'Add price for '+code:'Add a line price',field:row.querySelector('[name="amount"]')};
+   if(missing==='add what this service was')return {text:'Add the procedure description',field:row.querySelector('[name="description"]')};
+   return {text:'Choose a procedure code',field:row.querySelector('[name="procedure"],[name="code"]:not([type="hidden"])')};
+  }
+  if(charges.dataset.draftStale||charges.dataset.chargeConflict||charges.dataset.chargeSaveState==='error')return {text:'Review unsaved charges'};
+  if(chargeTableHasChanges(charges)){
+   if(charges.dataset.mode==='correction')return {text:'Apply charge correction'};
+   return {text:'Procedure changes pending'};
+  }
+ }
+ const diagnosis=body.querySelector('#visit-diagnoses-form');
+ if(diagnosis?.dataset.visitId===activeVisit?.id&&typeof visitDiagnosisDrafts!=='undefined'&&visitDiagnosisDrafts.has(activeVisit.id)){
+  const invalid=diagnosis.querySelector('[data-diagnosis-row] input:invalid');
+  if(invalid)return {text:'Finish the diagnosis',field:invalid};
+  return {text:'Diagnosis changes pending'};
+ }
+ return null;
+}
 // Keep the live editors under the encounter while the native dialog is closed. The visit note
 // can redraw without destroying their inputs or replacing the dialog currently in the top layer.
 function encounterCodesDialogCurrent(dialog){
@@ -2407,14 +2432,24 @@ function encounterOpenCodesDialog(launcher,area='codes'){
  if(!encounterCodesDialogCurrent(dialog)||dialog.hidden)return;
  if(!dialog.open){
   dialog.codesLauncher=launcher||document.activeElement;
-  dialog.querySelector('[data-retain-encounter-codes]').hidden=true;
   const state=dialog.querySelector('[data-codes-editor-state]');
-  state.classList.remove('is-problem');state.textContent='Draft changes save automatically.';
+  const draft=encounterCodesDraftState(dialog);
+  state.classList.toggle('is-problem',!!draft);
+  state.textContent=draft?.text||'Changes save automatically.';
   dialog.showModal();
  }
  encounterTemplateCodesPaint(dialog);
  if(typeof diagnosisSuggestCheck==='function')diagnosisSuggestCheck();
  const body=dialog.querySelector('.sheet-body');
+ if(area==='pending'){
+  const field=encounterCodesDraftState(body)?.field;
+  if(field){
+   revealInvalidChargeField(field,field.form);
+   field.focus();
+   return;
+  }
+  area='codes';
+ }
  const diagnosisField=body.querySelector('#visit-diagnoses-form input[name="code"]:not([disabled]):not([readonly])');
  const enteringFirst=area==='codes'&&(diagnosisField?!diagnosisField.value.trim():!encounterSavedCodes(activeVisit,null).diagnoses?.length);
  if(enteringFirst)area='diagnoses';
@@ -2436,18 +2471,24 @@ async function encounterSaveCodesDialog(dialog,{applyCorrection=false}={}){
  if(!encounterCodesDialogCurrent(dialog)||!dialog.open||dialog.codesSaving)return;
  const state=dialog.querySelector('[data-codes-editor-state]'),save=dialog.querySelector('[data-save-encounter-codes]');
  const current=()=>encounterCodesDialogCurrent(dialog)&&dialog.open;
- const close=dialog.querySelector('[data-close-encounter-codes]'),retain=dialog.querySelector('[data-retain-encounter-codes]');
- retain.hidden=true;
+ const close=dialog.querySelector('[data-close-encounter-codes]');
  dialog.codesSaving=true;save.disabled=true;close.disabled=true;
  state.classList.remove('is-problem');state.textContent='Saving…';
  try{
-  await flushVisitCodeDiagnoses(dialog.querySelector('#visit-diagnoses-form'));
-  if(!current())return;
   const charges=dialog.querySelector('#billing-account-form');
-  if(charges?.dataset.mode!=='correction'||applyCorrection)await flushEncounterProcedures(charges,current);
+  const applying=applyCorrection&&charges?.dataset.mode==='correction';
+  try{await flushVisitCodeDiagnoses(dialog.querySelector('#visit-diagnoses-form'));}
+  catch(error){if(applying)throw error;}
+  if(!current())return;
+  if(charges?.dataset.mode!=='correction'||applying){
+   try{
+    if(!applying&&charges&&chargeTableWaiting(charges))await saveChargeTable(charges);
+    else await flushEncounterProcedures(charges,current);
+   }catch(error){if(applying)throw error;}
+  }
   if(current())dialog.close();
  }catch(error){
-  if(current()){state.classList.add('is-problem');state.textContent=error.message||'The changes could not be saved.';retain.hidden=false;}
+  if(current()){state.classList.add('is-problem');state.textContent=error.message||'The correction could not be applied.';}
  }finally{dialog.codesSaving=false;save.disabled=false;close.disabled=false;}
 }
 function encounterCodeEditorParent(documentation,visit,account,diagnoses,editor,{needsDiagnosis=false,needsProcedure=false,postAccount=null}={}){
@@ -2464,7 +2505,7 @@ function encounterCodeEditorParent(documentation,visit,account,diagnoses,editor,
  let heading=documentation.querySelector('[data-encounter-codes-heading]');
  if(!heading){
   heading=document.createElement('div');heading.className='section-head';heading.id='encounter-codes-heading';heading.dataset.encounterCodesHeading='';
-  heading.innerHTML='<h3>Diagnoses &amp; procedures</h3><div class="actions"><button type="button" data-open-encounter-codes aria-haspopup="dialog" aria-controls="encounter-codes-dialog">Add diagnosis</button><button type="button" class="primary" data-encounter-post-charges hidden>Post charges</button></div>';
+  heading.innerHTML='<div><h3>Diagnoses &amp; procedures</h3><p class="encounter-code-status muted" data-encounter-code-status role="status" hidden></p></div><div class="actions"><button type="button" data-open-encounter-codes aria-haspopup="dialog" aria-controls="encounter-codes-dialog">Add diagnosis</button><button type="button" class="primary" data-encounter-post-charges hidden>Post charges</button></div>';
   const noteActions=documentation.querySelector('#note-form > [data-note-actions]');
   if(noteActions){
    const footerStart=noteActions.parentElement.querySelector('#note-message')||noteActions;
@@ -2477,7 +2518,7 @@ function encounterCodeEditorParent(documentation,visit,account,diagnoses,editor,
  if(!dialog){
   dialog=document.createElement('dialog');dialog.className='sheet-dialog encounter-codes-dialog';dialog.dataset.encounterCodesDialog='';dialog.id='encounter-codes-dialog';dialog.setAttribute('aria-labelledby','encounter-codes-title');
   dialog.dataset.visit=visit.id;dialog.dataset.patient=selected;dialog.codesAccount=identity;
-  dialog.innerHTML='<div class="sheet-head"><h2 id="encounter-codes-title" tabindex="-1" autofocus>Diagnoses &amp; procedures</h2><button type="button" data-close-encounter-codes>Close</button></div><div class="sheet-body"></div><div class="encounter-codes-footer"><span data-codes-editor-state role="status"></span><button type="button" data-retain-encounter-codes hidden>Keep draft in this tab</button><button type="button" class="primary" data-save-encounter-codes>Done</button></div>';
+  dialog.innerHTML='<div class="sheet-head"><h2 id="encounter-codes-title" tabindex="-1" autofocus>Diagnoses &amp; procedures</h2><button type="button" data-close-encounter-codes>Close</button></div><div class="sheet-body"></div><div class="encounter-codes-footer"><span data-codes-editor-state role="status"></span><button type="button" class="primary" data-save-encounter-codes>Done</button></div>';
   // Claim fields share the procedure save, even if no lines were edited.
   const changedDetails=event=>{
    const field=event.target,form=field.closest?.('#billing-account-form');
@@ -2490,7 +2531,6 @@ function encounterCodeEditorParent(documentation,visit,account,diagnoses,editor,
   dialog.addEventListener('change',changedDetails,true);
   dialog.addEventListener('click',event=>{
    if(event.target.closest('[data-use-visit-type-codes]')){encounterApplyTemplateCodes(dialog);return;}
-   if(event.target.closest('[data-retain-encounter-codes]')){dialog.close();return;}
    if(event.target.closest('[data-close-encounter-codes]')){void encounterSaveCodesDialog(dialog);return;}
    if(event.target.closest('[data-save-encounter-codes]')){void encounterSaveCodesDialog(dialog,{applyCorrection:true});return;}
    if(event.target===dialog){const rect=dialog.getBoundingClientRect();if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)void encounterSaveCodesDialog(dialog);}
@@ -2500,6 +2540,7 @@ function encounterCodeEditorParent(documentation,visit,account,diagnoses,editor,
    if(!encounterCodesDialogCurrent(dialog))return;
    if(typeof captureVisitDiagnosisDraft==='function')captureVisitDiagnosisDraft();
    if(typeof captureBillingChargeDraft==='function')captureBillingChargeDraft();
+   encounterStepsSchedule();
    const opener=dialog.codesLauncher?.isConnected?dialog.codesLauncher:$('encounter-documentation')?.querySelector('[data-open-encounter-codes]');
    opener?.focus?.({preventScroll:true});
    if(typeof encounterCodesStripRender==='function')void encounterCodesStripRender();
@@ -2527,7 +2568,7 @@ function encounterCodeEditorParent(documentation,visit,account,diagnoses,editor,
  if(launcher.textContent!==launcherLabel)launcher.textContent=launcherLabel;
  const save=dialog.querySelector('[data-save-encounter-codes]');save.hidden=!editable;
  const correcting=editor?.querySelector('#billing-account-form[data-mode="correction"]');
- const doneLabel=correcting?'Save correction and close':'Done';
+ const doneLabel=correcting?'Apply correction':'Done';
  if(save.textContent!==doneLabel)save.textContent=doneLabel;
  const codes=encounterCodesStripMarkup(saved,{interactive:false,includeProcedures,needsDiagnosis,needsProcedure});
  if(summary.codesMarkup!==codes){summary.codesMarkup=codes;summary.innerHTML=codes;}
@@ -2900,10 +2941,11 @@ function encounterInsurerPayment(s,model){
  if(s.state==='insurance_outside')return 'Insurer billed outside SunCharts';
  return model.sent?'Insurer payment pending':'Insurer payment pending claim submission';
 }
-function encounterNextAction(page,summary,model){
+function encounterNextAction(page,summary,model,codesDraft){
  const button=selector=>[...page.querySelectorAll(selector)].find(node=>!node.closest('[hidden],dialog:not([open])'));
  const follow=(label,control)=>control?{label,control,run:()=>control.click()}:null;
  const codes=button('[data-open-encounter-codes]');
+ const finishCodes=codesDraft&&codes?{label:codesDraft.text,control:codes,run:event=>encounterOpenCodesDialog(event.currentTarget,'pending')}:null;
  const addCode=codes&&['diagnoses','procedures'].includes(codes.dataset.encounterCodesArea)?{
   label:codes.dataset.encounterCodesArea==='diagnoses'?'Add diagnosis':'Add procedure',control:codes,run:event=>{
    const kind=codes.dataset.encounterCodesArea==='diagnoses'?'diagnosis':'procedure';
@@ -2920,7 +2962,7 @@ function encounterNextAction(page,summary,model){
    const field=note.elements[missing[0]],name={subjective:'subjective',objective:'objective',assessment:'assessment',plan:'plan'}[missing[0]];
    return {label:missing.length===4?'Write note':`Add ${name}`,run(){encounterContentScroll(field,'instant','1');field?.focus({preventScroll:true});}};
   }
-  if(addCode)return addCode;
+  if(finishCodes||addCode)return finishCodes||addCode;
   const combined=button('#note-form [data-action="sign-bill"],#note-form [data-review-after-sign]');
   return combined?follow(combined.textContent,combined):follow('Sign note',sign);
  }
@@ -2929,7 +2971,7 @@ function encounterNextAction(page,summary,model){
  const signedClaim=button('#claim-screen-footer .actions > button:not([data-open-signed-claim-details])');
  const remit=button('[data-step-payment] [data-revenue-remittance]');
  if(!model.closed&&summary.account?.status!=='posted'&&!model.sent){
-  if(addCode)return addCode;
+  if(finishCodes||addCode)return finishCodes||addCode;
   if(post)return follow(post.textContent,post);
  }
  const coverage=button('[data-step-payment] [data-apply-posted-coverage]');
@@ -2945,16 +2987,28 @@ function encounterNextAction(page,summary,model){
  }
  return follow('Take payment',collect);
 }
-function encounterNextSync(page,guide,action,patientDue,posted=false){
+function encounterNextSync(page,guide,action,patientDue,posted=false,{claimText='',paymentText=''}={}){
  const primary=guide.querySelector('[data-encounter-next]'),payment=guide.querySelector('[data-encounter-early-payment]');
+ const claimCard=guide.querySelector('[data-guide-claim]'),patientCard=guide.querySelector('[data-guide-payment]');
+ const payAction=!!action?.control?.hasAttribute('data-visit-collect');
+ const actionCard=payAction&&paymentText?patientCard:claimCard;
+ if(primary.parentElement!==actionCard)actionCard.append(primary);
+ const claimStatus=guide.querySelector('[data-guide-claim-text]'),paymentStatus=guide.querySelector('[data-guide-payment-text]');
+ if(claimStatus.textContent!==claimText)claimStatus.textContent=claimText;
+ if(paymentStatus.textContent!==paymentText)paymentStatus.textContent=paymentText;
+ claimStatus.parentElement.hidden=!claimText;
+ paymentStatus.parentElement.hidden=!paymentText;
  const previous=page.encounterNextControl;
  if(previous!==action?.control){
   previous?.removeAttribute('data-encounter-next-source');
   action?.control?.setAttribute('data-encounter-next-source','');
   page.encounterNextControl=action?.control;
  }
- const showPayment=patientDue>0&&!action?.control?.hasAttribute('data-visit-collect');
- guide.hidden=!action&&!showPayment;
+ const showPayment=patientDue>0&&!payAction;
+ claimCard.hidden=!claimText&&!(action&&actionCard===claimCard);
+ patientCard.hidden=!paymentText&&!showPayment;
+ guide.hidden=claimCard.hidden&&patientCard.hidden;
+ guide.classList.toggle('encounter-guide-balances',!!paymentText);
  primary.hidden=!action;primary.disabled=!!action?.control?.disabled;
  if(action&&primary.textContent!==action.label)primary.textContent=action.label;
  primary.onclick=action?.run||null;
@@ -3006,7 +3060,7 @@ function encounterStepsSync(){
   let guide=page.querySelector('[data-encounter-guide]');
   if(!guide){
    guide=document.createElement('div');guide.className='encounter-guide';guide.dataset.encounterGuide='';
-   guide.innerHTML='<button type="button" class="primary" data-encounter-next></button><button type="button" data-encounter-early-payment></button>';
+   guide.innerHTML='<div data-guide-claim><div hidden><strong>Insurance claim</strong><span data-guide-claim-text></span></div><button type="button" class="primary" data-encounter-next></button></div><div data-guide-payment><div hidden><strong>Patient payment</strong><span data-guide-payment-text></span></div><button type="button" data-encounter-early-payment></button></div>';
   }
   stepper.hidden=!showing;
   const editorRooming=$('visit-editor')?.querySelector('[id="encounter-rooming-vitals"]');
@@ -3139,8 +3193,16 @@ function encounterStepsSync(){
   label(one,'Note','');
   label(three,'Payment','');
 
-  const saved=encounterSavedCodes(v,account),codesReady=saved.lines.some(line=>line.code)&&
+  const codesDraft=encounterCodesDraftState(codeParent);
+  const saved=encounterSavedCodes(v,account),codesReady=!codesDraft&&saved.lines.some(line=>line.code)&&
    (model.selfPay||!!saved.diagnoses?.length);
+  const codesStatus=codesHeading?.querySelector('[data-encounter-code-status]');
+  if(codesStatus){
+   const text=codesDraft?.text||(codesReady?'Codes saved':'');
+   if(codesStatus.textContent!==text)codesStatus.textContent=text;
+   codesStatus.hidden=!text;
+   codesStatus.classList.toggle('is-problem',!!codesDraft);
+  }
   const missingNote=typeof noteMissingForSign==='function'&&noteMissingForSign(documentation.querySelector('#note-form')).length;
   const needsCodes=billingAllowed&&['sign_visit','add_charges','post_charges'].includes(s.state)&&!codesReady;
   const claimNeedsAction=['claim_cancelled','claimmd_correction','claim_rejected','correct_claim','denied'].includes(s.state);
@@ -3180,10 +3242,13 @@ function encounterStepsSync(){
    stepper.innerHTML=markup;
    stepper.encounterMarkup=markup;
   }
-  const next=showing?encounterNextAction(page,s,model):null;
+  const next=showing?encounterNextAction(page,s,model,codesDraft):null;
   const posted=s.account?.status==='posted';
   const patientDue=showing&&billingAllowed&&canCollect?(posted?s.patient.owes_now_cents:s.patient.copay_due_cents):0;
-  encounterNextSync(page,guide,next,patientDue,posted);
+  const showBalances=showing&&billingAllowed&&model.signed;
+  const claimText=showBalances&&showClaim?visitBillingStatus(s,visitBillingStateContext()).headline:'';
+  const paymentText=showBalances?body(three).querySelector('[data-payment-summary]')?.textContent||'Checking balance…':'';
+  encounterNextSync(page,guide,next,patientDue,posted,{claimText,paymentText});
   encounterStepsWatchScroll(page,showing);
   if(showing&&!opening&&document.activeElement!==focused){
    const restore=focusedChip?stepper.querySelector(`[data-encounter-step-open="${focusedChip}"]`):focusedLabel;

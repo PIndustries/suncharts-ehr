@@ -649,10 +649,16 @@ dialog.sheet-dialog:has(.payment-encounter-preview){width:min(760px,94vw);max-wi
 .encounter-step-toolbar{display:flex;align-items:center;gap:10px}
 .encounter-step-toolbar .encounter-step-chips{flex:1;min-width:0}
 .encounter-guide{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding-block:4px}
-.encounter-guide[hidden],.encounter-guide button[hidden]{display:none}
-.encounter-guide [data-encounter-early-payment]{margin-inline-start:auto}
+.encounter-guide[hidden],.encounter-guide [hidden]{display:none}
+.encounter-guide-balances{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+.encounter-guide-balances>div{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 16px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.encounter-guide-balances:has(>div[hidden])>div:not([hidden]){grid-column:1/-1}
+.encounter-guide-balances strong,.encounter-guide-balances span{display:block}
+.encounter-guide-balances span{font-size:var(--fs-sm);color:var(--muted)}
+@media(max-width:640px){.encounter-guide-balances{grid-template-columns:1fr}}
 #visit-page-host button.primary[data-encounter-next-source]{background:var(--surface);border-color:var(--line);color:var(--ink);box-shadow:none}
 #visit-page-host button.primary[data-encounter-next-source]:hover:not(:disabled){background:var(--accent);border-color:var(--blue)}
+#visit-page-host [data-encounter-claim-status] [data-encounter-next-source]{display:none}
 @media(max-width:600px){.encounter-step-toolbar{gap:4px}.encounter-step-toolbar .encounter-step-chips{flex:1 0 100%}}
 .encounter-step-instruction{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0}
 #visit-page-host[data-encounter-steps] .encounter-workspace-heading .section-head{align-items:center}
@@ -774,6 +780,8 @@ label.claim-field-correction small#practice-npi-correction{color:var(--warning-t
 #signed-note-record[open]>summary{margin-bottom:10px}
 [data-encounter-codes-heading]{margin:20px 0 6px}
 [data-encounter-codes-heading] .actions{margin:0}
+.encounter-code-status{margin:2px 0 0;font-size:var(--fs-sm)}
+.encounter-code-status.is-problem{color:var(--warning-text)}
 .note-field-needed{color:var(--error-text);font-weight:600}
 [data-encounter-codes-summary].encounter-codes-strip{grid-template-columns:repeat(2,minmax(0,1fr));margin:0}
 [data-previous-procedure-choices][hidden]{display:none}
@@ -783,6 +791,7 @@ dialog.encounter-codes-dialog[open]{display:flex;flex-direction:column}
 .encounter-codes-dialog .sheet-head,.encounter-codes-footer{flex:none;padding:12px 18px}
 .encounter-codes-dialog #billing-account-form[data-mode="draft"]>h3:first-child{display:none}
 .encounter-codes-dialog [data-diagnosis-up]:disabled{display:none}
+.encounter-codes-dialog [data-save-charge-correction]{display:none}
 .encounter-codes-dialog .sheet-head h2{font-size:var(--fs-lg);margin:0}
 .encounter-codes-dialog .sheet-body{min-height:0;overflow:auto;overscroll-behavior:contain}
 .encounter-codes-footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:12px;border-top:1px solid var(--line)}
