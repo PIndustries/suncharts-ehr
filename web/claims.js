@@ -234,12 +234,14 @@ function claimRowsMarkup(claims,now=Date.now(),sort=claimWorklistFilters.sort){
 function claimEmptyRow(){return `<tr><td colspan="5" class="table-empty">${claimWorklistFilterFields.some(field=>claimWorklistFilters[field])?'No claims match these filters.':({action:'No claims need staff action.',send:'No claims to send.',fix:'No claims need correction.',wait:'No claims in flight.',history:'No claim history.'})[claimStatusFilter]||'No claims.'}</td></tr>`;}
 function coverageWorklistAction(row,queue){
  const payer=row.choices?.length===1?row.choices[0].payer_id:null;
- if(['inactive_payer','payer_id'].includes(row.blocker_code)&&me?.role==='owner')return {label:payer?'Edit payer':'Open payer directory',kind:'payer',payer};
+ if(row.blocker_code==='inactive_payer'&&me?.role==='owner')return {label:payer?'Edit payer':'Open payer directory',kind:'payer',payer};
  if(typeof workspaceResourceAllowed==='function'&&!workspaceResourceAllowed('clinical'))return null;
  if(!row.visit_id)return {label:'Review charges',kind:'account'};
+ if(row.state==='apply_coverage'&&queue.can_apply_coverage&&(!row.blocked_reason||row.blocker_code==='payer_id')){
+  return {label:queue.can_prepare_claim?'Apply insurance and review claim':'Apply insurance',kind:row.state};
+ }
  if(!row.blocked_reason){
-  if(row.state==='apply_coverage'&&queue.can_apply_coverage&&queue.can_prepare_claim)return {label:'Apply insurance',kind:row.state};
-  if(row.state==='prepare_claim'&&queue.can_prepare_claim)return {label:'Prepare claim',kind:row.state};
+  if(row.state==='prepare_claim'&&queue.can_prepare_claim)return {label:'Finish claim',kind:row.state};
  }
  if(row.blocker_code==='sign_encounter')return {label:'Open visit note',kind:'note'};
  if(row.blocker_code==='existing_claim')return {label:'Review claim',kind:'claim'};
@@ -260,7 +262,7 @@ function coverageWorklistRows(queue,rows=queue.items){
  return rows.map(row=>{
   const action=coverageWorklistAction(row,queue),count=row.choices?.length||0;
   const coverage=count===1?row.choices[0].payer_name:count>1?`${count} policies on file`:'';
-  const status=row.blocked_reason||(row.state==='prepare_claim'?'Insurance applied. Claim pending.':'Posted as self-pay.');
+  const status=row.blocked_reason||(row.state==='prepare_claim'?'Insurance applied · Claim still needs review.':'Posted as self-pay.');
   const visit=typeof encounterNumberLabel==='function'?encounterNumberLabel(row.encounter_number):'';
   const context=[visit,row.service_date&&displayDate(row.service_date)].filter(Boolean).join(' · ');
   const next=action?`<button type="button" data-coverage-worklist-account="${esc(row.account_id)}">${esc(action.label)}</button>`:'Ask billing staff';
@@ -270,7 +272,7 @@ function coverageWorklistRows(queue,rows=queue.items){
    <td role="cell"><dl class="coverage-worklist-amounts">
     <div><dt>Posted charges</dt><dd>${amount(row.total_cents)}</dd></div>
     <div><dt>Patient paid</dt><dd>${amount(row.patient_paid_cents)}</dd></div>
-    <div><dt>Patient owes now</dt><dd>${amount(row.patient_owes_now_cents)}</dd></div>
+    <div><dt>Patient balance</dt><dd>${row.state==='apply_coverage'?'Review insurance first':amount(row.patient_owes_now_cents)}</dd></div>
    </dl></td>
    <td role="cell" class="monitor-action">${next}</td>
   </tr>`;

@@ -449,7 +449,7 @@ async function openEncounterCoverageWorklistAction(accountId,action,version){
  if(!current())return;
  const data=encounterRevenueState.data,summary=data?.summary;
  if(data?.stale||data?.error||summary?.account?.id!==accountId||summary.account.version!==account.version)throw new Error(changed);
- if(action==='apply_coverage')return openEncounterPostedCoverage(null,{accountId,prepareClaim:true});
+ if(action==='apply_coverage')return openEncounterPostedCoverage(null,{accountId});
  if(action==='prepare_claim'){
   if(summary.state==='prepare_claim')await prepareVisitClaim();
   if(current()&&encounterRevenueState.data?.summary?.claim?.id)visitReviewOpen();
@@ -1918,6 +1918,7 @@ function encounterCollectProblem(state){
  const scope=collectSession.encounter;
  if(!currentEncounterCollect(scope))return 'Open the payment window for the current encounter.';
  if(!scope.appointment)return 'Link an appointment to this encounter to take a payment.';
+ if(encounterRevenueState.data?.summary?.insurance?.added_after_posting===true)return 'Apply insurance before taking payment for this visit.';
  if(!scope.canCollect)return scope.status;
  const request=encounterTenderRequest(scope);
  if(request?.running||request?.refreshing)return 'Checking the payment and current balance…';
@@ -2055,7 +2056,7 @@ async function sendEncounterCash(request,plan){
    plan.saved.push(receipt);request.receipts.push(receipt);
   }
  }catch(error){
-  if([400,403,404,422].includes(error.status)){
+  if([400,403,404,409,422].includes(error.status)){
    request.retryCash=null;
    if(plan.saved.length&&currentEncounterCollect(scope)&&collectSession===request.session)
     collectPartTaken(plan.bodies.slice(0,plan.saved.length).reduce((sum,body)=>sum+body.amount_cents,0),plan.label,plan.saved.at(-1),scope.appointment);
@@ -2077,17 +2078,17 @@ function openCollectModal(){
  const review=patient.receipt_needs_review||summary?.receipts?.some(receipt=>!receipt.voided&&receipt.needs_review);
  const balance=posted?patient.owes_now_cents:summary?.insurance?.insured===true?patient.copay_due_cents:null;
  const known=scoped&&!data.error&&!data.stale&&!review&&Number.isSafeInteger(balance)&&balance>=0;
- const due=known&&balance>0?balance:null;
- const canCollect=!!(encounterPaymentAppointment(appointment)&&due&&billingCan('create'));
  const correction=known&&encounterPostedCoverageAccount(summary);
  const newCoverage=known&&(summary.insurance?.added_after_posting||correction);
+ const due=known&&!newCoverage&&balance>0?balance:null;
+ const canCollect=!!(encounterPaymentAppointment(appointment)&&due&&billingCan('create'));
  const scope={patient:selected,tenant:me?.tenant_id||'',identity:me,visit:visit?.id,appointment:current,canCollect,
-  status:review?'Review the payment history before collecting.':!known?'The current balance could not be confirmed.':balance===0?(posted?'No patient amount due.':'No copay due.'):!canCollect?'Payment collection is unavailable for this encounter.':''};
+  status:newCoverage?'':review?'Review the payment history before collecting.':!known?'The current balance could not be confirmed.':balance===0?(posted?'No patient amount due.':'No copay due.'):!canCollect?'Payment collection is unavailable for this encounter.':''};
  const home=panel.parentNode,marker=document.createComment('visit-billing-collect');home.insertBefore(marker,panel);
  const head=document.createElement('div');head.dataset.collectHead='';panel.prepend(head);
  collectSession={target:due,owedAtOpen:due||0,copayOnly:!posted&&due>0,taken:[],group:crypto.randomUUID(),encounters:canCollect?[{appointment:current,owes:due,paid:0,on:true}]:[],current,encounter:scope};
- head.innerHTML=`<div data-collect-owed>${known?collectOwedMarkup({showDue:false}):''}</div><div data-collect-encounters></div><div data-collect-progress></div><p data-collect-availability role="status">${esc(current?scope.status:'Link an appointment to this encounter to take a payment.')}</p><div data-collect-reconcile></div>${canCollect?`<nav class="invoice-tabs collect-methods" role="tablist" aria-label="Payment method">${collectMethods.map(([key,label])=>`<button type="button" role="tab" data-collect-method="${key}" aria-selected="false" disabled>${label}</button>`).join('')}</nav><div data-collect-holder></div>`:''}`;
- if(newCoverage)head.insertAdjacentHTML('afterbegin',`<div class="warning" data-collect-coverage-review><strong>Insurance is on file for this visit.</strong><p>This amount is based on self-pay. Apply insurance to update what the patient owes.</p>${correction?'<button type="button" class="primary" data-collect-apply-insurance>Apply insurance</button>':''}</div>`);
+ head.innerHTML=`<div data-collect-owed>${known&&!newCoverage?collectOwedMarkup({showDue:false}):''}</div><div data-collect-encounters></div><div data-collect-progress></div><p data-collect-availability role="status">${esc(current||newCoverage?scope.status:'Link an appointment to this encounter to take a payment.')}</p><div data-collect-reconcile></div>${canCollect?`<nav class="invoice-tabs collect-methods" role="tablist" aria-label="Payment method">${collectMethods.map(([key,label])=>`<button type="button" role="tab" data-collect-method="${key}" aria-selected="false" disabled>${label}</button>`).join('')}</nav><div data-collect-holder></div>`:''}`;
+ if(newCoverage)head.insertAdjacentHTML('afterbegin',`<div class="warning" data-collect-coverage-review><strong>Apply insurance to update what the patient owes.</strong>${correction?`<p><button type="button" class="primary" data-collect-apply-insurance>${postedCoverageActionLabel()}</button></p>`:'<p>Ask billing staff to review the insurance for this visit.</p>'}</div>`);
  panel.hidden=false;
  const dialog=sheetOpen(canCollect?'Take payment':'Patient payments',panel);dialog.classList.add('sheet-wide','collect-sheet');collectDialog=dialog;
  const badge=collectTestBadgeMarkup();if(badge){const heading=dialog.querySelector('.sheet-head h3');if(heading)heading.insertAdjacentHTML('afterend',badge);}
@@ -2632,10 +2633,17 @@ function encounterPostedCoverageAccount(summary=encounterRevenueState.data?.summ
  const added=summary.insurance.added_after_posting??(serviceDate&&billingEffectiveCoverages(serviceDate).length>0);
  return added?account:null;
 }
-async function openEncounterPostedCoverage(button,{accountId=button?.dataset.applyPostedCoverage,prepareClaim=false}={}){
+function postedCoverageCanPrepare(){
+ return typeof workspaceResourceAllowed!=='function'||workspaceResourceAllowed('claims','create');
+}
+function postedCoverageActionLabel(){
+ return postedCoverageCanPrepare()?'Apply insurance and review claim':'Apply insurance';
+}
+async function openEncounterPostedCoverage(button,{accountId=button?.dataset.applyPostedCoverage}={}){
  const account=encounterPostedCoverageAccount();
  if(!account||account.id!==accountId)throw new Error('Refresh the encounter before applying insurance.');
  if(document.querySelector('dialog[data-posted-coverage-sheet][open]'))return;
+ const prepareClaim=postedCoverageCanPrepare();
  const patient=selected,visit=activeVisit.id,identity=me;
  const path=`/api/v1/patients/${encodeURIComponent(patient)}/billing/accounts/${encodeURIComponent(account.id)}/coverage`;
  const node=document.createElement('div');
@@ -2663,23 +2671,62 @@ async function openEncounterPostedCoverage(button,{accountId=button?.dataset.app
  const option=choice=>{
   const name=[choice.payer_name,choice.plan_name].filter(Boolean).join(' · ');
   const details=[name,choice.priority&&human(choice.priority),choice.member_id&&`Member ${choice.member_id}`].filter(Boolean).join(' · ');
-  return `<option value="${esc(choice.id)}"${prepareClaim&&choice.electronic===false?' disabled':''}>${esc(details)}${prepareClaim&&choice.electronic===false?' (add Claim.MD payer ID)':''}</option>`;
+  return `<option value="${esc(choice.id)}">${esc(details)}</option>`;
  };
- const selectable=choices.filter(choice=>!prepareClaim||choice.electronic!==false);
- const only=selectable.length===1?selectable[0]:null;
- const action=prepareClaim?'Apply insurance and prepare claim':'Apply insurance';
- node.innerHTML=`<form data-posted-coverage-form><p>${esc(visitBillingDate(review.service_date))} · ${money(account.total_cents)} posted</p><p>Your saved codes, charges and payments stay on this encounter.</p><label>Billing coverage<select name="coverage_id" required><option value="">Choose insurance</option>${choices.map(option).join('')}</select></label><p role="alert" data-posted-coverage-error hidden></p><div class="actions"><button type="submit" class="primary" ${selectable.length?'':'disabled'}>${action}</button><button type="button" data-sheet-close>Cancel</button></div></form>`;
+ const primary=choices.filter(choice=>choice.priority==='primary');
+ const preferred=primary.length===1?primary[0]:choices.length===1?choices[0]:null;
+ const action=postedCoverageActionLabel();
+ node.innerHTML=`<form data-posted-coverage-form><p>${esc(visitBillingDate(review.service_date))} · ${money(account.total_cents)} posted</p><p>Your saved codes, charges and payments stay on this encounter.</p><label>Billing coverage<select name="coverage_id" required><option value="">Choose insurance</option>${choices.map(option).join('')}</select></label><div data-posted-payer-fix hidden></div><p role="alert" data-posted-coverage-error hidden></p><div class="actions"><button type="submit" class="primary">${action}</button><button type="button" data-sheet-close>Cancel</button></div></form>`;
  const form=node.querySelector('form'),submit=form.querySelector('button[type="submit"]'),errorLine=form.querySelector('[data-posted-coverage-error]');
  const choiceField=form.elements.coverage_id;
- if(only)choiceField.value=only.id;
- if(!selectable.length){errorLine.textContent='Add a Claim.MD payer ID to the saved policy before preparing the claim.';errorLine.hidden=false;}
+ const payerFix=form.querySelector('[data-posted-payer-fix]');
+ const selection=()=>choices.find(row=>row.id===choiceField.value);
+ const needsPayerId=choice=>prepareClaim&&choice?.electronic===false;
+ function showPayerFix(){
+  const choice=selection(),missing=needsPayerId(choice);
+  submit.disabled=!choice||missing;
+  payerFix.hidden=!missing;
+  if(!missing){payerFix.replaceChildren();return;}
+  const mayUpdate=me?.role==='owner'&&!!choice.payer_id;
+  payerFix.innerHTML=mayUpdate?`<label>Claim.MD payer ID for ${esc(choice.payer_name)}<input inputmode="text" name="posted_payer_id" maxlength="100" autocomplete="off"></label><p class="muted">Use the ID listed in the Claim.MD payer directory. This updates the practice payer record.</p><button type="button" data-save-posted-payer-id>Save payer ID</button>`:
+   '<p>Ask practice administration to add the Claim.MD payer ID for this insurance.</p>';
+ }
+ if(preferred)choiceField.value=preferred.id;
+ choiceField.addEventListener('change',()=>{errorLine.hidden=true;showPayerFix();});
+ showPayerFix();
  choiceField.focus({preventScroll:true});
+ payerFix.addEventListener('click',async event=>{
+  const button=event.target.closest('[data-save-posted-payer-id]'),choice=selection();
+  if(!button||saving||!open()||!needsPayerId(choice)||me?.role!=='owner')return;
+  const field=form.elements.posted_payer_id,payerCode=field?.value.trim();
+  if(!payerCode){errorLine.textContent='Enter the Claim.MD payer ID.';errorLine.hidden=false;field?.focus();return;}
+  saving=true;choiceField.disabled=true;button.disabled=true;errorLine.hidden=true;
+  try{
+   const directory=await api('/api/v1/billing/payers');
+   if(!open())return;
+   const payer=directory.items?.find(row=>row.id===choice.payer_id);
+   if(!payer?.content?.active)throw new Error('This payer changed. Reopen the visit to review its insurance.');
+   const savedCode=payer.content.payer_code?.trim();
+   // If another worker changed the route or the previous response was lost, never overwrite it.
+   if(savedCode&&savedCode!==payerCode)throw new Error('A payer ID is already on file. Reopen the visit to review it.');
+   const saved=savedCode?payer:await api(`/api/v1/billing/payers/${encodeURIComponent(payer.id)}`,'PUT',{
+    content:{...payer.content,payer_code:payerCode},reason:'Set Claim.MD payer ID before applying posted coverage'
+   },payer.version);
+   if(!open())return;
+   if(saved?.id!==payer.id||saved.content?.payer_code?.trim()!==payerCode)throw new Error('The payer update could not be confirmed. Reopen the visit to review it.');
+   if(typeof billingPayers!=='undefined')billingPayers=billingPayers.map(row=>row.id===saved.id?saved:row);
+   choice.electronic=true;
+   showPayerFix();submit.focus();
+  }catch(error){
+   if(open()){errorLine.textContent=error.message;errorLine.hidden=false;}
+  }finally{saving=false;if(open()){choiceField.disabled=false;button.disabled=false;}}
+ });
  let payload=null,unconfirmed=false;
  form.addEventListener('submit',async event=>{
   event.preventDefault();
   if(saving||submit.disabled||!open()||!billingCan('edit'))return;
-  const choice=selectable.find(row=>row.id===choiceField.value);
-  if(!choice){errorLine.textContent='Choose insurance for this service date.';errorLine.hidden=false;return;}
+  const choice=selection();
+  if(!choice||needsPayerId(choice))return;
   saving=true;submit.disabled=true;errorLine.hidden=true;
   let locked=false;
   if(!payload||(!unconfirmed&&payload.coverage_id!==choice.id))
@@ -2703,11 +2750,16 @@ async function openEncounterPostedCoverage(button,{accountId=button?.dataset.app
    if(!open())return;
    workspace.billing.accounts=workspace.billing.accounts.map(row=>row.id===updated.id?updated:row);
    saving=false;sheetClose(dialog);
-   renderEncounterRevenue();
+   renderEncounterRevenue({prepareClaim:false});
    await encounterRevenueState.pending;
    if(current()){
     const ready=encounterRevenueState.data?.summary?.claim?.id;
-    notice(prepareError&&!ready?`Insurance applied. ${prepareError}`:'Insurance applied. Review the claim before sending.',!!prepareError&&!ready);
+    const failed=prepareError&&!ready;
+    if(failed&&encounterRevenueState.data?.summary?.state==='prepare_claim'){
+     encounterRevenueState.data.prepareError=prepareError;
+     paintEncounterRevenue(encounterRevenueState,current);
+    }
+    notice(failed?`Insurance applied. ${prepareError}`:ready?'Insurance applied. Review the claim before sending.':'Insurance applied to this visit.',!!failed);
     if(claimId&&ready===claimId)visitReviewOpen();
    }
   }catch(error){
@@ -2853,7 +2905,9 @@ function encounterStepPayments(body,revenue,status,s,model,locked){
  const amount=posted?s.patient?.owes_now_cents:draftInsured?s.patient?.copay_due_cents:null;
  const known=Number.isSafeInteger(amount)&&amount>=0;
  const stale=encounterRevenueState.data?.stale,failed=encounterRevenueState.data?.error,review=s.patient?.receipt_needs_review||s.receipts?.some(r=>!r.voided&&r.needs_review);
- const canRecord=!stale&&!failed&&!review&&known&&amount>0&&(posted?!locked:draftInsured)&&(typeof billingCan!=='function'||billingCan('create'));
+ const correction=encounterPostedCoverageAccount(s);
+ const newCoverage=posted&&(s.insurance?.added_after_posting===true||!!correction);
+ const canRecord=!newCoverage&&!stale&&!failed&&!review&&known&&amount>0&&(posted?!locked:draftInsured)&&(typeof billingCan!=='function'||billingCan('create'));
  const appointment=revenueAppointment();
  const canCollect=canRecord&&encounterPaymentAppointment(appointment)&&s.patient_id===selected&&
   s.visit?.id===activeVisit?.id&&s.visit?.appointment_id===appointment.id;
@@ -2865,6 +2919,7 @@ function encounterStepPayments(body,revenue,status,s,model,locked){
  if(failed)text='Balance could not be loaded.';
  else if(stale)text='Balance could not be refreshed.';
  else if(review)text='Review the payment history before collecting.';
+ else if(newCoverage)text='Apply insurance to update what the patient owes.';
  else if(known)text=posted?(amount===0?'No patient amount due':'Patient amount due '+money(amount)):(amount===0?copayStatus:'Copay due '+money(amount));
  else if(s.patient&&selfPay&&!posted)text='Balance available after charges are posted.';
  else if(s.patient&&draftInsured)text='Copay not confirmed.';
@@ -2893,15 +2948,14 @@ function encounterStepPayments(body,revenue,status,s,model,locked){
  const write=(node,markup)=>{if(node.paymentMarkup!==markup){node.paymentMarkup=markup;node.innerHTML=markup;}};
  const history=!!(ledger||statements||s.receipts?.length||s.timeline?.length||posted||review);
  const unavailable=canRecord&&!canTakePayment&&!posted?'<p class="muted">Taking a copay requires an active appointment linked to this visit.</p>':'';
- const correction=encounterPostedCoverageAccount(s);
- const apply=correction?`<button type="button" class="primary" data-apply-posted-coverage="${esc(correction.id)}" aria-haspopup="dialog">Apply insurance</button>`:'';
- write(payment,`<div class="encounter-payment-summary" aria-live="polite"><p data-payment-summary>${esc(text)}</p>${unavailable}${correction?'<p>Posted as self-pay. Insurance is on file for this service date.</p>':''}${insurer?`<p class="muted" data-insurer-payment-summary>${esc(insurer)}</p>`:''}</div>${retry}${remittance}${apply}${canTakePayment?`<button type="button" ${correction?'':'class="primary" '}data-visit-collect>Take payment</button>`:''}${receipt}${history?'<button type="button" class="text-button" data-open-encounter-payment-history>Payment history</button>':''}`);
+ const apply=correction?`<button type="button" class="primary" data-apply-posted-coverage="${esc(correction.id)}" aria-haspopup="dialog">${postedCoverageActionLabel()}</button>`:'';
+ write(payment,`<div class="encounter-payment-summary" aria-live="polite"><p data-payment-summary>${esc(text)}</p>${unavailable}${correction?'<p>Posted as self-pay. Insurance is on file for this service date.</p>':''}${insurer?`<p class="muted" data-insurer-payment-summary>${esc(insurer)}</p>`:''}</div>${retry}${remittance}${apply}${canTakePayment?'<button type="button" class="primary" data-visit-collect>Take payment</button>':''}${receipt}${history?'<button type="button" class="text-button" data-open-encounter-payment-history>Payment history</button>':''}`);
  for(const button of ledger?.querySelectorAll('[data-visit-collect]')||[])button.hidden=true;
  let actions=destination.querySelector('[data-payment-detail-actions]');
  if(!actions){actions=document.createElement('div');actions.dataset.paymentDetailActions='';destination.append(actions);}
  if(selfPay){
   const ctx=typeof visitBillingStateContext==='function'?visitBillingStateContext():{canCreate:typeof billingCan!=='function'||billingCan('create'),canWrite:typeof billingCan!=='function'||billingCan()};
-  write(actions,visitBillingSelfPayDetails(s,ctx,encounterSelfPayCredits(s),{ledger:!!ledger,statements:!!statements,due:amount}));
+  write(actions,visitBillingSelfPayDetails(s,newCoverage?{...ctx,canCreate:false}:ctx,encounterSelfPayCredits(s),{ledger:!!ledger,statements:!!statements,due:amount}));
   return canTakePayment;
  }
  // The ledger presents the receipt once. Keep receipts absent from that list (including
@@ -2975,7 +3029,7 @@ function encounterNextAction(page,summary,model,codesDraft){
   if(post)return follow(post.textContent,post);
  }
  const coverage=button('[data-step-payment] [data-apply-posted-coverage]');
- if(coverage)return follow('Apply insurance',coverage);
+ if(coverage)return follow(coverage.textContent,coverage);
  if(remit)return follow('Review insurer payment',remit);
  const response={claim_rejected:'Review returned claim',correct_claim:'Review corrected charges',denied:'Review payer decision',review_response:'Review insurer response'}[summary.state];
  if(summary.state==='claimmd_correction'&&(signedClaim||claim))return follow(signedClaim?.textContent||'Review clearinghouse hold',signedClaim||claim);

@@ -2309,6 +2309,13 @@ async fn record_copay(
             "select an active appointment before recording its copay",
         ));
     }
+    coverage_application::require_reviewed_appointment_coverage(
+        &mut tx,
+        &a,
+        p,
+        &[v.appointment_id],
+    )
+    .await?;
     let coverage = if let Some(id) = v.coverage_id {
         Some(json!(coverage_row(&mut tx, &a, p, id).await?))
     } else {

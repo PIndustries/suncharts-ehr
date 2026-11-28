@@ -470,6 +470,13 @@ async fn create_with(
             ));
         }
     }
+    billing::coverage_application::require_reviewed_appointment_coverage(
+        &mut tx,
+        a,
+        patient,
+        &appointments,
+    )
+    .await?;
     let coverage: Option<Value> = if let Some(id) = input.coverage_id {
         Some(sqlx::query_scalar("SELECT to_jsonb(c)-'tenant_id' FROM insurance_coverages c WHERE tenant_id=$1 AND patient_id=$2 AND id=$3").bind(a.tenant_id).bind(patient).bind(id).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?)
     } else {

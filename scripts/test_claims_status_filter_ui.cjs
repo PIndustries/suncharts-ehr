@@ -318,13 +318,13 @@ const waitFor=async test=>{
  const blocked=`[data-coverage-worklist-account="${blockedCoverage.account_id}"]`;
  const prepare=`[data-coverage-worklist-account="${preparedCoverage.account_id}"]`;
  const amountCells=selector=>Array.from(coverage.$q(selector).closest('tr').querySelectorAll('dl div'),item=>[item.querySelector('dt').textContent,item.querySelector('dd').textContent]);
- assert.deepEqual(amountCells(apply),[['Posted charges','$475.00'],['Patient paid','$25.00'],['Patient owes now','$450.00']]);
- assert.deepEqual(amountCells(prepare),[['Posted charges','$475.00'],['Patient paid','$25.00'],['Patient owes now','$0.00']]);
+ assert.deepEqual(amountCells(apply),[['Posted charges','$475.00'],['Patient paid','$25.00'],['Patient balance','Review insurance first']]);
+ assert.deepEqual(amountCells(prepare),[['Posted charges','$475.00'],['Patient paid','$25.00'],['Patient balance','$0.00']]);
  assert.match(coverage.$q(apply).closest('tr').textContent,/ENC-0012 · Nov 19, 2026/);
- assert.equal(coverage.$q(apply).textContent,'Apply insurance');
+ assert.equal(coverage.$q(apply).textContent,'Apply insurance and review claim');
  assert.equal(coverage.$q(blocked).textContent,'Review payments');
  assert.match(coverage.$q(blocked).closest('tr').textContent,/Resolve the pending card payment/);
- assert.equal(coverage.$q(prepare).textContent,'Prepare claim');
+ assert.equal(coverage.$q(prepare).textContent,'Finish claim');
  coverage.stage('send').click();assert.equal(coverage.$q('[data-coverage-worklist]').hidden,true);
  coverage.stage('action').click();assert.equal(coverage.$q('[data-coverage-worklist]').hidden,false);
  await coverage.click(apply);
@@ -352,7 +352,7 @@ const waitFor=async test=>{
  assert.equal(coverage.stageCounts().action,0);hasIds(coverage,'claim',[]);
  coverage.routes.set(coverageBase,()=>({items:[coverageRow],can_apply_coverage:true,can_prepare_claim:false}));
  await coverage.click('[data-refresh-coverage-worklist]');
- assert.equal(coverage.$q(apply).textContent,'Review encounter');
+ assert.equal(coverage.$q(apply).textContent,'Apply insurance');
  assert.equal(coverage.stageCounts().action,1);
  coverage.ctx.workspaceResourceAllowed=resource=>resource!=='clinical';
  await coverage.ctx.claimsAutoRefreshLoad();
@@ -365,7 +365,7 @@ const waitFor=async test=>{
  assert.match(slowCoverage.$q('[data-coverage-worklist]').textContent,/Checking posted charges/);
  resolveCoverage({items:[coverageRow],...queueResult});
  await waitFor(()=>slowCoverage.$q(apply));
- assert.equal(slowCoverage.$q(apply).textContent,'Apply insurance');
+ assert.equal(slowCoverage.$q(apply).textContent,'Apply insurance and review claim');
  console.log('PASS coverage worklist totals, granular actions, retry, access and independent loading');
 
  const refresh=fixture();

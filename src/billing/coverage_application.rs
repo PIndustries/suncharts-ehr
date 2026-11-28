@@ -213,8 +213,49 @@ pub(crate) async fn added_after_posting(
     account_id: Uuid,
     service_date: NaiveDate,
 ) -> Result<bool> {
-    let choices = effective_choices(tx, a, patient, service_date).await?;
-    Ok(!choices.is_empty() && !reviewed_self_pay(tx, a, account_id, &choices).await?)
+    Ok(sqlx::query_scalar(&format!(
+        r#"SELECT EXISTS(
+            SELECT 1 FROM (SELECT $1::uuid AS tenant_id, $2::uuid AS patient_id,
+                $3::uuid AS id, $4::date AS service_date) b
+            CROSS JOIN LATERAL (SELECT c.id {EFFECTIVE_COVERAGES}
+                AND NOT coalesce({POSTED_REVIEW} ? c.id::text,false)) unreviewed
+        )"#
+    ))
+    .bind(a.tenant_id)
+    .bind(patient)
+    .bind(account_id)
+    .bind(service_date)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Check before starting a new tender, while holding the same tenant lock as coverage edits.
+pub(crate) async fn require_reviewed_appointment_coverage(
+    tx: &mut Transaction<'_, Postgres>,
+    a: &Actor,
+    patient: Uuid,
+    appointments: &[Uuid],
+) -> Result<()> {
+    let accounts: Vec<(Uuid, NaiveDate)> = sqlx::query_as(
+        "SELECT b.id,(b.content->>'service_date')::date FROM billing_accounts b
+         JOIN visits v ON v.tenant_id=b.tenant_id AND v.patient_id=b.patient_id AND v.id=b.visit_id
+         WHERE b.tenant_id=$1 AND b.patient_id=$2 AND v.appointment_id=ANY($3)
+            AND b.status='posted' AND b.coverage_snapshot IS NULL AND b.coverage_id IS NULL
+            AND b.content->>'coverage_id' IS NULL",
+    )
+    .bind(a.tenant_id)
+    .bind(patient)
+    .bind(appointments)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (account, service_date) in accounts {
+        if added_after_posting(tx, a, patient, account, service_date).await? {
+            return Err(Error::Conflict(
+                "review insurance added after posting before taking payment",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn options(

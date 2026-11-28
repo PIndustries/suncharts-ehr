@@ -15,15 +15,20 @@ const choices=[{id:'synthetic-policy',version:3,payer_name:'Synthetic Medicare',
 const path=`/api/v1/patients/${patient}/billing/accounts/${account.id}/coverage`;
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 
-function fixture({blocked='',version=account.version,readOnly=false,conflict=false,interrupted=false,queued=false,draftFailure=false,deliberate=false}={}){
- const dom=new JSDOM('<main id="visit-page-host"><div id="guide"><button data-encounter-next></button><button data-encounter-early-payment></button></div><div id="payment"></div><div id="encounter-revenue"></div></main>',{runScripts:'outside-only',url:'http://127.0.0.1'});
+function fixture({blocked='',version=account.version,readOnly=false,conflict=false,interrupted=false,draftFailure=false,deliberate=false,canPrepare=true,missingPayer=false,role='owner'}={}){
+ const dom=new JSDOM('<main id="visit-page-host"><div id="guide"><button data-encounter-next></button><button data-encounter-early-payment></button></div><div id="payment"></div><div id="encounter-revenue"><div id="visit-billing-collect" hidden></div></div></main>',{runScripts:'outside-only',url:'http://127.0.0.1'});
  const w=dom.window,d=w.document,calls=[],notices=[];
- const summary={visit,patient_id:patient,account,claim:null,state:'self_pay_collect',insurance:{insured:false,added_after_posting:!deliberate},patient:{owes_now_cents:45000},receipts:[]};
+ const appointment={id:'synthetic-appointment',patient_id:patient,status:'checked_in'};
+ const linkedVisit={...visit,appointment_id:appointment.id};
+ const summary={visit:linkedVisit,patient_id:patient,account,claim:null,state:'self_pay_collect',insurance:{insured:false,added_after_posting:!deliberate},patient:{owes_now_cents:45000},receipts:[]};
  const updated={...account,version:7,content:{...account.content,coverage_id:choices[0].id}};
  const originalCoverage={content:{status:'active',effective_date:'2025-01-01'}};
  const billing={accounts:[account],coverages:[originalCoverage],entries:[],copays:[]};
+ const payer={id:'synthetic-payer',version:2,content:{name:'Synthetic Medicare',active:true,payer_code:'',phone:'',address:''}};
+ const options=missingPayer?[{...choices[0],payer_id:payer.id,electronic:false},{...choices[0],id:'synthetic-secondary',priority:'secondary',payer_id:'synthetic-other-payer',electronic:true}]:choices;
  Object.assign(w,{
-  workspace:{patient:{id:patient},billing,appointments:[]},selected:patient,activeVisit:visit,me:{role:readOnly?'read_only':'owner'},chartSection:'visits',
+  workspace:{patient:{id:patient},billing,appointments:[appointment]},selected:patient,activeVisit:linkedVisit,me:{role:readOnly?'read_only':role},chartSection:'visits',
+  workspaceResourceAllowed:(resource,action)=>resource!=='claims'||action!=='create'||canPrepare,
   $:id=>d.getElementById(id),billingCan:()=>!readOnly,billingEffectiveCoverages:date=>date===serviceDate?[originalCoverage]:[],
   human:String,esc:value=>String(value??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;'),money:cents=>`$${(cents/100).toFixed(2)}`,
   notice:message=>notices.push(message),
@@ -32,11 +37,13 @@ function fixture({blocked='',version=account.version,readOnly=false,conflict=fal
   visitReviewOpen:()=>{reviewed++;},
   api:async(url,method,body,versionHeader)=>{
    calls.push([url,method,body,versionHeader]);
+   if(url==='/api/v1/billing/payers')return {items:[payer]};
+   if(url===`/api/v1/billing/payers/${payer.id}`)return {...payer,version:3,content:body.content};
    if(url.endsWith('/claims/prepare')){
     if(draftFailure)throw new Error('Test directory unavailable');
     return {outcome:'prepared',claim_id:'synthetic-claim'};
    }
-   if(!method)return {account_id:account.id,account_version:version,service_date:serviceDate,choices,blocked_reason:blocked};
+   if(!method)return {account_id:account.id,account_version:version,service_date:serviceDate,choices:options,blocked_reason:blocked};
    if(conflict)throw Object.assign(new Error('The selected coverage changed.'),{status:409});
    if(interrupted&&calls.length===2)throw new Error('Connection interrupted');
    return updated;
@@ -48,7 +55,7 @@ function fixture({blocked='',version=account.version,readOnly=false,conflict=fal
  let refreshed=0,reviewed=0;
  w.renderEncounterRevenue=()=>{
   assert.deepEqual(billing.accounts,[updated]);refreshed++;
-  if(queued)state.data.summary={...summary,account:updated,claim:draftFailure?null:{id:'synthetic-claim'}};
+  state.data.summary={...summary,account:updated,state:draftFailure?'prepare_claim':'send_claim',insurance:{insured:true},claim:draftFailure||!canPrepare?null:{id:'synthetic-claim'}};
  };
  const launcher=()=>d.querySelector('[data-apply-posted-coverage]');
  const payment=()=>w.encounterStepPayments(w.$('payment'),w.$('encounter-revenue'),null,summary,{selfPay:true},false);
@@ -58,10 +65,16 @@ function fixture({blocked='',version=account.version,readOnly=false,conflict=fal
 
 async function main(){
  const ok=fixture();
- assert.equal(ok.launcher().textContent,'Apply insurance');
+ assert.equal(ok.launcher().textContent,'Apply insurance and review claim');
+ assert.equal(ok.d.querySelector('[data-step-payment] [data-visit-collect]'),null,'the linked visit cannot present the stale balance for collection');
+ assert.equal(ok.w.openCollectModal(),true,'an older launcher still opens a payment-status sheet');
+ assert.equal(ok.d.querySelector('dialog[open] [data-collect-method]'),null);
+ assert.match(ok.d.querySelector('dialog[open]').textContent,/Apply insurance to update what the patient owes/);
+ assert.deepEqual(ok.calls,[],'opening the latest payment sheet does not reserve a checkout');
+ ok.w.sheetClose(ok.d.querySelector('dialog[open]'));
  const page=ok.w.$('visit-page-host'),next=ok.w.encounterNextAction(page,ok.summary,{signed:true,selfPay:true});
  ok.w.encounterNextSync(page,ok.w.$('guide'),next,0);
- assert.equal(ok.d.querySelector('[data-encounter-next]').textContent,'Apply insurance');
+ assert.equal(ok.d.querySelector('[data-encounter-next]').textContent,'Apply insurance and review claim');
  ok.d.querySelector('[data-encounter-next]').click();
  await tick();
  const form=ok.d.querySelector('dialog[open] [data-posted-coverage-form]');
@@ -73,13 +86,15 @@ async function main(){
  form.dispatchEvent(new ok.w.Event('submit',{cancelable:true}));
  form.dispatchEvent(new ok.w.Event('submit',{cancelable:true}));
  await tick();
- assert.equal(ok.calls.length,2,'one scoped write and no request to send a claim');
+ assert.equal(ok.calls.length,3,'coverage is applied once, then one draft is prepared without sending it');
  const [url,method,body,version]=ok.calls[1];
  assert.equal(url,path);assert.equal(method,'POST');assert.equal(version,6);
  assert.equal(body.coverage_id,choices[0].id);assert.equal(body.coverage_version,3);
  assert.equal(body.reason,'Apply insurance to posted self-pay charges');assert.match(body.request_id,/^[0-9a-f-]{36}$/);
+ assert.equal(body.prepare_for_claim,true);
  assert.deepEqual(ok.billing.accounts[0].content.lines,account.content.lines);
  assert.equal(ok.refreshed(),1);
+ assert.equal(ok.reviewed(),1);
  assert.equal(ok.d.querySelector('dialog[open]'),null);
  assert.match(ok.notices.at(-1),/Review the claim before sending/);
 
@@ -115,12 +130,12 @@ async function main(){
  assert.equal(fixture({readOnly:true}).launcher(),null);
  assert.equal(fixture({deliberate:true}).launcher(),null,'a documented self-pay decision stays in effect');
  for(const draftFailure of [false,true]){
-  const queued=fixture({queued:true,draftFailure});
+  const queued=fixture({draftFailure});
   queued.w.loadEncounterRevenueStatus=async()=>{};
   await assert.rejects(queued.w.openEncounterCoverageWorklistAction(account.id,'apply_coverage',5),/posted charges changed/);
   await queued.w.openEncounterCoverageWorklistAction(account.id,'apply_coverage',6);
   const queueForm=queued.d.querySelector('dialog form');
-  assert.equal(queueForm.querySelector('button[type=submit]').textContent,'Apply insurance and prepare claim');
+  assert.equal(queueForm.querySelector('button[type=submit]').textContent,'Apply insurance and review claim');
   queueForm.dispatchEvent(new queued.w.Event('submit',{cancelable:true}));
   await tick();
   assert.equal(queued.calls.length,3,'only options, application, and claim draft preparation');
@@ -131,6 +146,30 @@ async function main(){
   if(draftFailure)assert.match(queued.notices.at(-1),/Insurance applied/);
   queued.w.close();
  }
+ const missing=fixture({missingPayer:true});
+ await missing.w.openEncounterPostedCoverage(missing.launcher());
+ const fix=missing.d.querySelector('dialog form'),apply=fix.querySelector('button[type=submit]');
+ assert.equal(fix.elements.coverage_id.value,choices[0].id,'prefer the primary policy even if the secondary has an electronic route');
+ assert.equal(apply.disabled,true);
+ assert.match(fix.textContent,/Claim.MD payer ID for Synthetic Medicare/);
+ fix.elements.posted_payer_id.value='TEST-PAYER';
+ fix.querySelector('[data-save-posted-payer-id]').click();
+ await tick();
+ assert.equal(apply.disabled,false);
+ assert.deepEqual(missing.calls.map(([url,method])=>[url,method]),[[path,undefined],['/api/v1/billing/payers',undefined],['/api/v1/billing/payers/synthetic-payer','PUT']]);
+ fix.dispatchEvent(new missing.w.Event('submit',{cancelable:true}));
+ await tick();
+ assert.equal(missing.reviewed(),1);
+ missing.w.close();
+ const scoped=fixture({canPrepare:false,role:'staff'});
+ await scoped.w.openEncounterPostedCoverage(scoped.launcher());
+ const scopedForm=scoped.d.querySelector('dialog form');
+ assert.equal(scopedForm.querySelector('button[type=submit]').textContent,'Apply insurance');
+ scopedForm.dispatchEvent(new scoped.w.Event('submit',{cancelable:true}));
+ await tick();
+ assert.equal(scoped.calls.length,2,'billing staff without claim authority can apply insurance without preparing a claim');
+ assert.equal(scoped.calls[1][2].prepare_for_claim,undefined);
+ scoped.w.close();
  ok.w.close();changed.w.close();failed.w.close();
  console.log('PASS posted coverage: exact versions, no repeat writes, codes preserved, blocked and stale corrections, read-only staff');
 }
