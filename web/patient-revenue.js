@@ -3040,6 +3040,7 @@ function encounterNextAction(page,summary,model,codesDraft){
   const label=signedClaim?.textContent||claim.textContent;
   return follow(label==='Claim details'?'Review claim':label,signedClaim||claim);
  }
+ if(!collect&&claim&&['claimmd_received','waiting_insurer'].includes(summary.state))return follow('View claim status',claim);
  return follow('Take payment',collect);
 }
 function encounterNextSync(page,guide,action,patientDue,posted=false,{claimText='',paymentText=''}={}){
