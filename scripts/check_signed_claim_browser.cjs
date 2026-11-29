@@ -101,7 +101,9 @@ async function check(browser,viewport,variant){
 async function checkClaimResponse(browser,viewport,returned=false,held=false){
  const reason='Synthetic response: the procedure modifier does not match the billed service.';
  const ctx=await browser.createBrowserContext(),page=await ctx.newPage(),errors=[],writes=[];
- const currentVisit={...visit,status:'signed',signed_at:appointment.ends_at};
+ const procedureNote='Synthetic signed procedure documents separate sites.';
+ const currentVisit={...visit,patient_id:patient.id,status:'signed',signed_at:appointment.ends_at,
+  ...(held?{note:{...visit.note,procedure:procedureNote}}:{})};
  const billing=fixture(patientPath+'/billing',currentVisit,'insured',null,{});
  const claim={...billing.claims[0],patient_id:patient.id,account_id:billing.accounts[0].id,
   status:held?'submitted':returned?'rejected':'adjudicated',control_number:held?'SYN-HELD':returned?'SYN-RETURN':'SYN-APPEAL',
@@ -156,11 +158,12 @@ async function checkClaimResponse(browser,viewport,returned=false,held=false){
  try{
   await page.goto(origin+'/#/patients/'+patient.id+'/encounter/'+visit.id+'/visit');
   const summarySelector='[data-encounter-step-number="1"] [data-signed-claim-summary]';
-  const trigger=summarySelector+' [data-open-signed-claim-details]',details='dialog[data-signed-claim-details][open]',editor='dialog[data-visit-denial-editor][open]';
+  const trigger=held?'[data-guide-claim] [data-encounter-next]:not([hidden])':summarySelector+' [data-open-signed-claim-details]';
+  const details='dialog[data-signed-claim-details][open]',editor='dialog[data-visit-denial-editor][open]';
   await page.waitForSelector(trigger,{visible:true});
   if(held){
-   assert.match(await page.$eval(summarySelector,n=>n.innerText),/Fix 64405/);
-   await page.locator(trigger).click();
+   assert.match(await page.$eval(trigger,n=>n.innerText),/Review clearinghouse hold|Fix 64405/);
+   await page.click(trigger);
    const field=details+' [data-held-modifiers]';
    await page.waitForSelector(field,{visible:true});
    assert.equal(await page.$eval(field,input=>input.value),'50');
@@ -177,20 +180,33 @@ async function checkClaimResponse(browser,viewport,returned=false,held=false){
     await (await page.$(details)).screenshot({path:path.join(screenshotDir,`held-claim-modifiers-${viewport.width}.png`)});
    }
    await page.locator(xs).click();
-   await page.waitForFunction(()=>document.querySelector('[data-held-save-status]')?.textContent==='Saved');
+   await page.waitForFunction(()=>document.querySelector('[data-held-save-status]')?.textContent==='Draft saved');
    assert.equal(await page.$eval(xs,button=>button.getAttribute('aria-pressed')),'true');
    assert.equal(await page.$eval(field,input=>input.value),'50 XS');
    assert.deepEqual(writes,[{path:correctionPath,body:{report_id:source.report_id,submission_id:source.submission_id,line_index:0,modifiers:['50','XS']}}]);
-   await page.locator(details+' [data-held-review]').click();
-   assert.match(await page.$eval(details,node=>node.innerText),/SYN-CLAIMMD-467.*50, XS/s);
+   const note=details+' [data-held-open-note]';
+   await page.waitForSelector(note,{visible:true});
+   await page.click(note);
+   await page.waitForSelector(details,{hidden:true});
+   const returnLink=`[data-return-to-claim="${claim.id}"]`;
+   await page.waitForSelector(returnLink,{visible:true});
+   const signedNote=`#signed-note-record[data-visit-id="${visit.id}"]`;
+   assert.match(await page.$eval(signedNote+' .note-read',node=>node.innerText),/Synthetic signed procedure documents separate sites/);
+   assert.equal(await page.$(signedNote+' [data-note-actions]'),null,'the signed note stays read-only');
+   await page.click(returnLink);
+   await page.waitForSelector(`${details}[data-signed-claim-details="${claim.id}"] [data-held-modifiers]`,{visible:true});
+   assert.match(await page.$eval(details,node=>node.innerText),/Fix procedure 64405/);
+   assert.equal(await page.$eval(field,input=>input.value),'50 XS','return restores the exact saved correction');
+   assert.equal(writes.length,1,'reading the note and returning does not edit or submit the claim');
    await page.locator(details+' [data-held-confirm]').click();
    const link=details+' a[href="https://www.claim.md/"]';
    await page.waitForSelector(link,{visible:true});
+   assert.match(await page.$eval(details,node=>node.innerText),/SYN-CLAIMMD-467.*50, XS/s);
    assert.deepEqual(writes,[writes[0],{path:correctionPath,body:{...writes[0].body,reviewed:true}}]);
    assert.match(await page.$eval(link,node=>node.textContent),/Continue in Claim.MD/);
    assert.equal(await page.$(details+' [data-signed-claim-send]'),null);
    assert.deepEqual(errors,[]);
-   console.log(viewport.width+'px PASS held claim: verified line focus, autosave, single confirmation and scoped Claim.MD portal handoff');
+   console.log(viewport.width+'px PASS held claim: verified line focus, autosave, signed note round trip, single confirmation and scoped Claim.MD portal handoff');
    return;
   }
   assert.match(await page.$eval(summarySelector,n=>n.innerText),returned?/Returned before payer acceptance.*Review returned claim/s:/Review payer decision/);
@@ -393,9 +409,10 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
   const start=canceledSource==='worklist'?'/claims':canceledSource==='history'?'/claims/'+original.id:
    '/patients/'+patient.id+'/encounter/'+signed.id+'/'+section;
   await page.goto(origin+'/#'+start);
-  const trigger='[data-encounter-step-number="1"] [data-signed-claim-summary] [data-open-signed-claim-details]';
+  const trigger='[data-guide-claim] [data-encounter-next]:not([hidden])';
   const dialog='dialog[data-signed-claim-details][open]',overview=dialog+' [data-signed-claim-overview]';
-  const send=overview+' [data-signed-claim-send]',preview=overview+' [data-encounter-claim-form]';
+  const send=overview+' [data-signed-claim-send]',preview=dialog+' [data-encounter-claim-form]';
+  const claimDetails=dialog+' [data-signed-claim-all-fields] > summary';
   if(canceled){
    let action;
    if(canceledSource==='encounter'){
@@ -437,7 +454,8 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
    console.log(viewport.width+'px PASS canceled claim from '+canceledSource+' creates an exact new draft, with separate '+(delegated?'delegated':'direct')+' consent and no delivery on close');
    return;
   }
-  await page.locator(trigger).click();
+  await page.waitForSelector(trigger,{visible:true});
+  await page.click(trigger);
   if(blocked){
    const edit=overview+' [data-signed-claim-edit-ready]';
    const place=dialog+' [data-signed-claim-fix="place_of_service"]';
@@ -517,7 +535,7 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
   assert.match(await page.$eval(overview,node=>node.innerText),/Avery Example.*SYN-READY.*Synthetic Medicare.*Prior authorization\s+\(Box 23\).*Ready to send.*This claim has not been sent\./s);
   assert.equal(await page.$eval(overview+' [data-signed-claim-authorization]',node=>node.querySelector('input')?.value??node.textContent),authorization||'Not entered');
   assert.doesNotMatch(await page.$eval(dialog,node=>node.innerText),/Review and send|Claim progress|Now: Finish the claim|SYN-ACCOUNT-AUTH/);
-  assert.match(await page.$eval(overview+' #signed-claim-attestation',node=>node.innerText),/confirm the provider signature is on file, benefits are assigned, release of information is authorized, and I reviewed the codes and addresses/);
+  assert.match(await page.$eval(overview+' #signed-claim-attestation',node=>node.innerText),/confirm the provider signature is on file.*assignment of benefits and release of information are on file.*reviewed the codes, addresses and consents/);
   assert.match(await page.$eval(overview,node=>node.innerText),/Diagnoses.*Procedures.*Patient address.*400 Synthetic Clinic/s);
   assert.deepEqual(await page.$$eval(dialog+' button.primary',nodes=>nodes.filter(node=>node.checkVisibility()).map(node=>node.textContent.trim())),['Send claim to Claim.MD']);
   assert.equal(await page.$$eval(dialog+' details[open]',nodes=>nodes.filter(node=>node.checkVisibility()).length),0);
@@ -533,6 +551,7 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
   // A script click cannot attest. Physical browser preview leaves the same review sheet open.
   await page.$eval(send,node=>node.click());
   assert.deepEqual(writes,[]);
+  await page.locator(claimDetails).click();
   await page.locator(preview).click();
   const previewSheet='dialog.receipt-preview-sheet[open]';
   await page.waitForSelector(previewSheet+' iframe[title="Claim form (CMS-1500)"]',{visible:true});
@@ -560,13 +579,13 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
    // Preview immediately after an edit must flush both the in-flight version and the latest value.
    const auth=dialog+' input[data-signed-claim-auth]';
    await page.locator(auth).fill('SYN-FIRST-EDIT');
-   await page.waitForFunction(()=>document.querySelector('[data-signed-claim-auth-status]')?.textContent==='Saving…');
+   await page.waitForFunction(()=>document.querySelector('[data-signed-claim-save-status]')?.textContent==='Saving draft…');
    for(let attempt=0;attempt<200&&!releaseFirstAuthorization;attempt++)await new Promise(resolve=>setTimeout(resolve,10));
    assert.equal(typeof releaseFirstAuthorization,'function','the first versioned autosave reached the fixture');
    await page.locator(auth).fill('SYN-LATEST-EDIT');
-   const openPreview=page.locator(preview).click();
+   await page.locator(claimDetails).click();
+   await page.click(preview);
    releaseFirstAuthorization();
-   await openPreview;
    const frameNode=await page.waitForSelector(previewSheet+' iframe[title="Claim form (CMS-1500)"]',{visible:true});
    const frame=await frameNode.contentFrame();
    await frame.waitForFunction(()=>document.body.innerText.includes('Box 23: SYN-LATEST-EDIT'));
@@ -581,11 +600,11 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
    failNextAuthorization=true;
    await page.locator(auth).fill('SYN-AUTH-RETRY');
    await page.locator(send).click();
-   await page.waitForSelector(dialog+' [data-signed-claim-auth-retry]',{visible:true});
+   await page.waitForSelector(dialog+' [data-signed-claim-save-retry]',{visible:true});
    assert.equal(await page.$eval(auth,node=>node.value),'SYN-AUTH-RETRY');
    assert.equal(await page.$('[role="alertdialog"]'),null);
-   await page.locator(dialog+' [data-signed-claim-auth-retry]').click();
-   await page.waitForFunction(()=>document.querySelector('[data-signed-claim-auth-status]')?.textContent==='Saved');
+   await page.locator(dialog+' [data-signed-claim-save-retry]').click();
+   await page.waitForFunction(()=>document.querySelector('[data-signed-claim-save-status]')?.textContent==='Draft saved');
    await page.keyboard.press('Escape');await page.waitForSelector(dialog,{hidden:true});
    assert.equal(writes.length,4);
    assert.ok(writes.every(item=>item.method==='PUT'&&item.route===claimEndpoint));
@@ -641,6 +660,10 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
  const browser=await puppeteer.launch({...target,headless:true,pipe:true,args:['--disable-background-networking','--disable-component-update','--no-first-run']});
  try{
   for(const viewport of [{width:1280,height:900},{width:390,height:844,isMobile:true,hasTouch:true}]){
+   if(process.env.READY_CLAIM_ONLY==='1'){
+    await checkReadyClaim(browser,viewport);
+    continue;
+   }
    if(process.env.BLOCKED_CLAIM_ONLY==='1'){
     await checkReadyClaim(browser,viewport,false,false,'encounter','field');
     await checkReadyClaim(browser,viewport,false,false,'encounter','connection');

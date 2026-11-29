@@ -297,7 +297,7 @@ const waitFor=async test=>{
  assert.match(canceled.ctx.claimPrimaryActionMarkup(corrected,{canceled_claim_recovery:recovery}),/data-claim-intent="resubmit"[^>]*>Resubmit claim/);
  assert.doesNotMatch(canceled.ctx.claimPrimaryActionMarkup(older,{tracking:{submissions:[{status:'prepared',id:id(300)}]}}),/Resubmit claim|data-claim-existing-submission/);
  await canceled.click(resubmit);
- assert.deepEqual(canceled.opened,[['chart'],[corrected.patient_id,recovery.encounter_id],['resubmit',recovery]]);
+ assert.deepEqual(canceled.opened,[[corrected.patient_id,recovery.encounter_id],['resubmit',recovery]],'skip the patient directory and select the linked visit directly');
  canceled.opened.length=0;
  const changed={...recovery,account_version:10};
  canceled.routes.set(claimsBase+'/'+corrected.id,()=>({claim:corrected,canceled_claim_recovery:changed}));

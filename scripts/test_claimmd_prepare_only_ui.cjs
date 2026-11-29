@@ -105,7 +105,7 @@ vm.runInContext("claimMdConnectionState={connected:true,active:{id:'setting',par
  assert.match(pollingForm.innerHTML,/Queued for Claim.MD/);
  await timer();
  assert.match(pollingForm.innerHTML,/Claim.MD received/);
- assert.match(pollingForm.innerHTML,/Receipt claimmd-file:1/);
+ assert.match(pollingForm.innerHTML,/Clearinghouse receipt<\/dt><dd>claimmd-file:1/);
  assert.match(pollingForm.innerHTML,/Waiting for payer response/);
  assert.equal(timer,null,'automatic checks stop once the exact receipt arrives');
  const pending={isConnected:true,claimRecord:scoped,querySelector:()=>null};

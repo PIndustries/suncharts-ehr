@@ -274,7 +274,7 @@ html:has(#app.shell),body:has(#app.shell){height:100%;overflow:hidden;scroll-beh
  #chart .patient-banner-encounter-caption{font-size:var(--fs-eyebrow)}
  #chart .patient-banner-encounter small{line-height:1.25}
 }
-#chart:has(#patient-banner [data-banner-item="current-encounter"]) #record-context{display:none}
+#chart:has(#patient-banner [data-banner-item="current-encounter"]) #record-context:not(:has([data-return-to-claim])){display:none}
 /* Keep the open encounter and the header chips readable at every width. */
 #chart .patient-banner-bottom .patient-banner-visit{max-width:100%;flex-wrap:wrap;white-space:normal;overflow:visible}
 #chart .patient-banner-visit .patient-banner-text{white-space:normal;overflow:visible;overflow-wrap:anywhere}

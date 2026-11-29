@@ -1660,10 +1660,13 @@ function renderEncounterInvoices(){
 // form without recording or charging anything.
 const collectMethods=[['cash','Cash'],['check','Check'],['reader','Card reader'],['saved','Card on file'],['link','Payment link']];
 let collectDialog=null;
-// Keep pending writes and uncertain cash retries with the appointment if a chart is replaced.
-const encounterTenderRequests=new Map();
-function encounterTenderKey(scope){return JSON.stringify([scope.tenant,scope.patient,scope.appointment]);}
-function encounterTenderRequest(scope){return scope&&encounterTenderRequests.get(encounterTenderKey(scope));}
+// Retain unresolved recordings in memory for the signed-in staff member and original encounter.
+const encounterTenderRequests=new WeakMap();
+function encounterTenderKey(scope){return JSON.stringify([scope.patient,scope.visit,scope.appointment]);}
+function encounterTenderRequest(scope){return scope?.identity&&encounterTenderRequests.get(scope.identity)?.get(encounterTenderKey(scope));}
+function activeEncounterTenderScope(){
+ return {patient:selected,identity:typeof me==='undefined'?null:me,visit:activeVisit?.id,appointment:activeVisit?.appointment_id??null};
+}
 // One payment can be taken in parts — card, then cash, then a check — against one amount to
 // collect. Each method starts at what is left; the window lists what was taken.
 let collectSession={target:null,owedAtOpen:null,taken:[],group:null,encounters:[],current:null};
@@ -1765,7 +1768,7 @@ function collectPartTaken(amount,label,receipt,appointment,detail){
   paintInsuranceCopayModal(hostedCopayStateFor(scope.appointment));
  }else if(typeof loadEncounterRevenueStatus==='function')void Promise.resolve(loadEncounterRevenueStatus(encounterChargeAccount(),true)).then(()=>{const node=dialog?.querySelector('[data-collect-owed]');if(node&&dialog.isConnected){node.innerHTML=collectOwedMarkup({showDue:false});if(typeof flashUpdated==='function')flashUpdated(node);}}).catch(()=>{});
  const left=collectLeftCents(),slot=collectPanelTarget();if(!slot)return;
- const receiptButton=receipt?.id&&collectSession.group?`<button type="button" data-collect-receipt="${esc(collectSession.group)}" data-appointment="${esc(appointment||'')}" class="primary">View receipt</button>`:'';
+ const receiptButton=receipt?.id?collectReceiptButton(collectSession.group,appointment):'';
  if(left>0){slot.innerHTML=`<section class="collect-step-done" role="status"><p><b>✓ ${money(amount)} ${esc(label)} taken.</b> ${money(left)} left to pay. Choose how to take the rest above.</p></section>`;return;}
  const restoreFocus=slot.contains?.(document.activeElement);
  slot.innerHTML=collectDoneMarkup(amount,label,receiptButton);
@@ -1791,7 +1794,10 @@ function collectPanelTarget(){
  const holder=collectDialog?.querySelector('[data-collect-holder]');if(holder)return holder;
  const slot=$('encounter-hosted-copay-reader');return slot&&collectDialog?.contains(slot)?slot:null;
 }
-function collectDoneMarkup(amount,label,receiptButton){
+function collectReceiptButton(group,appointment){
+ return group?`<button type="button" data-collect-receipt="${esc(group)}" data-appointment="${esc(appointment||'')}" class="primary">View receipt</button>`:'';
+}
+function collectDoneMarkup(amount,label,receiptButton,confirmation=''){
  // What the extra does is what the server does with it: allocate_copays caps what a receipt
  // applies at the posted balance, so anything beyond it stays unapplied credit on the
  // patient's account. The encounter's balance is never driven negative.
@@ -1800,7 +1806,7 @@ function collectDoneMarkup(amount,label,receiptButton){
  const taken=collectTakenCents(),parts=collectSession.taken.length,over=Math.max(0,taken-owed);
  const head=parts>1?`${money(taken)} paid in ${parts} parts`:`${money(amount)} ${esc(label)} recorded`;
  const sentence=collectSession.insurance?'Recorded for the selected appointment.':over>0?(over<taken?`${money(over)} more than ${several?'these encounters':'this encounter'} owed stays as credit on the patient's account.`:`${money(taken)} stays as credit on the patient's account. This encounter owed nothing.`):several&&paidFor>1?`The payment is shared between ${paidFor} encounters.`:several&&paidFor===1&&!collectSession.encounters.find(e=>e.paid>0&&e.appointment===collectSession.current)?'The payment goes to the encounter you chose.':collectSession.copayOnly?'The copay is held for this encounter and comes off the bill when its charges are posted.':'The payment goes to this encounter\'s balance.';
- return `<section class="collect-done" role="status"><div class="collect-done-mark" aria-hidden="true">✓</div><h3>${head}</h3><p class="muted">${sentence}</p><div class="actions">${receiptButton}<button type="button" ${receiptButton?'':'class="primary" '}data-sheet-close>Done</button></div></section>`;
+ return `<section class="collect-done" role="status"><div class="collect-done-mark" aria-hidden="true">✓</div><h3>${head}</h3><p class="muted">${confirmation||sentence}</p><div class="actions">${receiptButton}<button type="button" ${receiptButton?'':'class="primary" '}data-sheet-close>Done</button></div></section>`;
 }
 function collectOwedMarkup({showDue=true}={}){
  const summary=encounterRevenueState?.data?.summary,p=summary?.patient||{},owes=p.owes_now_cents;
@@ -1918,12 +1924,12 @@ function encounterCollectProblem(state){
  const scope=collectSession.encounter;
  if(!currentEncounterCollect(scope))return 'Open the payment window for the current encounter.';
  if(!scope.appointment)return 'Link an appointment to this encounter to take a payment.';
- if(encounterRevenueState.data?.summary?.insurance?.added_after_posting===true)return 'Apply insurance before taking payment for this visit.';
- if(!scope.canCollect)return scope.status;
  const request=encounterTenderRequest(scope);
  if(request?.running||request?.refreshing)return 'Checking the payment and current balance…';
  if(request?.retryCash)return 'The last recording is unconfirmed. Retry that same payment before starting another.';
  if(request)return 'Refresh the encounter balance before taking another payment.';
+ if(encounterRevenueState.data?.summary?.insurance?.added_after_posting===true)return 'Apply insurance before taking payment for this visit.';
+ if(!scope.canCollect)return scope.status;
  if(typeof navigator!=='undefined'&&navigator.onLine===false)return 'You’re offline. Connect to take a payment.';
  if(encounterRevenueState.data?.stale||encounterRevenueState.data?.error)return 'The current balance could not be confirmed.';
  if(!state?.availability)return 'Checking payment options…';
@@ -1996,7 +2002,7 @@ async function refreshEncounterTender(request,scope=collectSession.encounter){
   }
   if(request.card&&state!==request.cardState)await loadHostedCopays(scope.appointment,true);
   if(!currentEncounterCollect(scope))return;
-  encounterTenderRequests.delete(encounterTenderKey(scope));
+  encounterTenderRequests.get(scope.identity).delete(encounterTenderKey(scope));
   if(collectSession!==request.session&&collectSession.encounter===scope){
    const balance=summary.account?.status==='posted'?summary.patient?.owes_now_cents:summary.patient?.copay_due_cents;
    const due=Number.isSafeInteger(balance)&&balance>0?balance:0;
@@ -2010,6 +2016,14 @@ async function refreshEncounterTender(request,scope=collectSession.encounter){
     collectPanelTarget()?.replaceChildren();
    }
    collectEncountersPaint();
+   if(request.confirmedCash){
+    const {total,label,group,parts}=request.confirmedCash,panel=collectPanelTarget();
+    if(panel){
+     const confirmation=parts>1?`The payment is shared between ${parts} encounters.`:'The original payment recording was confirmed.';
+     panel.innerHTML=collectDoneMarkup(total,label,collectReceiptButton(group,scope.appointment),confirmation);
+     panel.querySelector('[data-collect-receipt]')?.focus({preventScroll:true});
+    }
+   }
   }
  }finally{
   request.refreshing=false;
@@ -2041,7 +2055,8 @@ async function runEncounterCollectTender(form,key,action){
   throw new Error(encounterCollectProblem(state)||'This payment method is unavailable.');
  const card=!['cash','check'].includes(key);
  const request={session,scope,card,cardState:card?state:null,receipts:[]};
- encounterTenderRequests.set(encounterTenderKey(scope),request);
+ if(!encounterTenderRequests.has(scope.identity))encounterTenderRequests.set(scope.identity,new Map());
+ encounterTenderRequests.get(scope.identity).set(encounterTenderKey(scope),request);
  return executeEncounterTender(request,action);
 }
 async function sendEncounterCash(request,plan){
@@ -2064,9 +2079,10 @@ async function sendEncounterCash(request,plan){
   throw error;
  }
  request.retryCash=null;
- if(currentEncounterCollect(scope)&&collectSession===request.session){
+ if(currentEncounterCollect(scope)){
   const total=plan.bodies.reduce((sum,body)=>sum+body.amount_cents,0);
-  collectPartTaken(total,plan.label,plan.saved.at(-1),scope.appointment);
+  if(collectSession===request.session)collectPartTaken(total,plan.label,plan.saved.at(-1),scope.appointment);
+  else request.confirmedCash={total,label:plan.label,group:plan.bodies[0].payment_group_id,parts:plan.bodies.length};
  }
 }
 function openCollectModal(){
@@ -2082,15 +2098,16 @@ function openCollectModal(){
  const newCoverage=known&&(summary.insurance?.added_after_posting||correction);
  const due=known&&!newCoverage&&balance>0?balance:null;
  const canCollect=!!(encounterPaymentAppointment(appointment)&&due&&billingCan('create'));
- const scope={patient:selected,tenant:me?.tenant_id||'',identity:me,visit:visit?.id,appointment:current,canCollect,
+ const scope={...activeEncounterTenderScope(),appointment:current,canCollect,
   status:newCoverage?'':review?'Review the payment history before collecting.':!known?'The current balance could not be confirmed.':balance===0?(posted?'No patient amount due.':'No copay due.'):!canCollect?'Payment collection is unavailable for this encounter.':''};
+ const request=billingCan('create')&&currentEncounterCollect(scope)?encounterTenderRequest(scope):null;
  const home=panel.parentNode,marker=document.createComment('visit-billing-collect');home.insertBefore(marker,panel);
  const head=document.createElement('div');head.dataset.collectHead='';panel.prepend(head);
  collectSession={target:due,owedAtOpen:due||0,copayOnly:!posted&&due>0,taken:[],group:crypto.randomUUID(),encounters:canCollect?[{appointment:current,owes:due,paid:0,on:true}]:[],current,encounter:scope};
- head.innerHTML=`<div data-collect-owed>${known&&!newCoverage?collectOwedMarkup({showDue:false}):''}</div><div data-collect-encounters></div><div data-collect-progress></div><p data-collect-availability role="status">${esc(current||newCoverage?scope.status:'Link an appointment to this encounter to take a payment.')}</p><div data-collect-reconcile></div>${canCollect?`<nav class="invoice-tabs collect-methods" role="tablist" aria-label="Payment method">${collectMethods.map(([key,label])=>`<button type="button" role="tab" data-collect-method="${key}" aria-selected="false" disabled>${label}</button>`).join('')}</nav><div data-collect-holder></div>`:''}`;
+ head.innerHTML=`<div data-collect-owed>${known&&!newCoverage?collectOwedMarkup({showDue:false}):''}</div><div data-collect-encounters></div><div data-collect-progress></div><p data-collect-availability role="status">${esc(current||newCoverage?scope.status:'Link an appointment to this encounter to take a payment.')}</p><div data-collect-reconcile></div>${canCollect?`<nav class="invoice-tabs collect-methods" role="tablist" aria-label="Payment method">${collectMethods.map(([key,label])=>`<button type="button" role="tab" data-collect-method="${key}" aria-selected="false" disabled>${label}</button>`).join('')}</nav>`:''}${canCollect||request?'<div data-collect-holder></div>':''}`;
  if(newCoverage)head.insertAdjacentHTML('afterbegin',`<div class="warning" data-collect-coverage-review><strong>Apply insurance to update what the patient owes.</strong>${correction?`<p><button type="button" class="primary" data-collect-apply-insurance>${postedCoverageActionLabel()}</button></p>`:'<p>Ask billing staff to review the insurance for this visit.</p>'}</div>`);
  panel.hidden=false;
- const dialog=sheetOpen(canCollect?'Take payment':'Patient payments',panel);dialog.classList.add('sheet-wide','collect-sheet');collectDialog=dialog;
+ const dialog=sheetOpen(request?'Review payment recording':canCollect?'Take payment':'Patient payments',panel);dialog.classList.add('sheet-wide','collect-sheet');collectDialog=dialog;
  const badge=collectTestBadgeMarkup();if(badge){const heading=dialog.querySelector('.sheet-head h3');if(heading)heading.insertAdjacentHTML('afterend',badge);}
  dialog.canCloseSheet=()=>{const request=encounterTenderRequest(scope);return !(request?.running||request?.refreshing);};
  head.querySelector('[data-collect-apply-insurance]')?.addEventListener('click',()=>{
@@ -2098,7 +2115,6 @@ function openCollectModal(){
   sheetClose(dialog,()=>{void openEncounterPostedCoverage(null,{accountId:correction.id}).catch(error=>notice(error.message,true));});
  });
  dialog.addEventListener('close',()=>{if(collectDialog===dialog)collectDialog=null;if(marker.parentNode){panel.hidden=true;head.remove();const slot=$('encounter-hosted-copay-reader');if(slot&&!slot.querySelector('[data-reader-payment="waiting"],[data-reader-payment="finishing"]'))slot.replaceChildren();marker.parentNode.insertBefore(panel,marker);marker.remove();}else panel.remove();if(dialog.dataset.refresh&&currentEncounterCollect(scope))void collectRefresh();},{once:true});
- const request=encounterTenderRequest(scope);
  if(canCollect||request){
   const state=hostedCopayStateFor(current);
   paintEncounterCollectModal(state);
@@ -2201,7 +2217,7 @@ if(typeof document!=='undefined'){
   if(reconcile&&collectDialog?.contains(reconcile)){
    event.preventDefault();
    const current=collectSession.encounter,request=encounterTenderRequest(current);
-   if(!request||!currentEncounterCollect(current)||request.running||request.refreshing)return;
+   if(!request||!billingCan('create')||!currentEncounterCollect(current)||request.running||request.refreshing)return;
    const retry=request.retryCash;
    void run(()=>retry?executeEncounterTender(request,()=>sendEncounterCash(request,retry)):refreshEncounterTender(request,current));
    return;
@@ -2912,7 +2928,9 @@ function encounterStepPayments(body,revenue,status,s,model,locked){
  const canCollect=canRecord&&encounterPaymentAppointment(appointment)&&s.patient_id===selected&&
   s.visit?.id===activeVisit?.id&&s.visit?.appointment_id===appointment.id;
  const canRecordBalance=canRecord&&!canCollect&&!!encounterBalancePaymentAccount(s);
- const canTakePayment=canCollect||canRecordBalance;
+ const scope=activeEncounterTenderScope();
+ const reviewRecording=typeof billingCan==='function'&&billingCan('create')&&currentEncounterCollect(scope)&&encounterTenderRequest(scope);
+ const canTakePayment=!reviewRecording&&(canCollect||canRecordBalance);
  const copays=draftInsured?(s.receipts||[]).filter(r=>!r.voided&&r.amount_cents>(r.refunded_cents||0)):[];
  const copayStatus=copays.some(r=>r.test===false)?'Copay recorded':copays.length&&copays.every(r=>r.test===true)?'Test copay recorded':'No copay due';
  let text='Balance pending';
@@ -2947,9 +2965,11 @@ function encounterStepPayments(body,revenue,status,s,model,locked){
  }
  const write=(node,markup)=>{if(node.paymentMarkup!==markup){node.paymentMarkup=markup;node.innerHTML=markup;}};
  const history=!!(ledger||statements||s.receipts?.length||s.timeline?.length||posted||review);
- const unavailable=canRecord&&!canTakePayment&&!posted?'<p class="muted">Taking a copay requires an active appointment linked to this visit.</p>':'';
+ const unavailable=canRecord&&!canCollect&&!canRecordBalance&&!posted?'<p class="muted">Taking a copay requires an active appointment linked to this visit.</p>':'';
  const apply=correction?`<button type="button" class="primary" data-apply-posted-coverage="${esc(correction.id)}" aria-haspopup="dialog">${postedCoverageActionLabel()}</button>`:'';
- write(payment,`<div class="encounter-payment-summary" aria-live="polite"><p data-payment-summary>${esc(text)}</p>${unavailable}${correction?'<p>Posted as self-pay. Insurance is on file for this service date.</p>':''}${insurer?`<p class="muted" data-insurer-payment-summary>${esc(insurer)}</p>`:''}</div>${retry}${remittance}${apply}${canTakePayment?'<button type="button" class="primary" data-visit-collect>Take payment</button>':''}${receipt}${history?'<button type="button" class="text-button" data-open-encounter-payment-history>Payment history</button>':''}`);
+ const collect=reviewRecording?'<button type="button" class="primary" data-visit-collect data-review-payment-recording>Review payment recording</button>':
+  canTakePayment?'<button type="button" class="primary" data-visit-collect>Take payment</button>':'';
+ write(payment,`<div class="encounter-payment-summary" aria-live="polite"><p data-payment-summary>${esc(text)}</p>${unavailable}${correction?'<p>Posted as self-pay. Insurance is on file for this service date.</p>':''}${insurer?`<p class="muted" data-insurer-payment-summary>${esc(insurer)}</p>`:''}</div>${retry}${remittance}${apply}${collect}${receipt}${history?'<button type="button" class="text-button" data-open-encounter-payment-history>Payment history</button>':''}`);
  for(const button of ledger?.querySelectorAll('[data-visit-collect]')||[])button.hidden=true;
  let actions=destination.querySelector('[data-payment-detail-actions]');
  if(!actions){actions=document.createElement('div');actions.dataset.paymentDetailActions='';destination.append(actions);}
@@ -3010,6 +3030,7 @@ function encounterNextAction(page,summary,model,codesDraft){
   }
  }:null;
  const collect=button('[data-step-payment] [data-visit-collect]');
+ if(collect?.hasAttribute('data-review-payment-recording'))return follow(collect.textContent,collect);
  if(!model.signed){
   const note=page.querySelector('#note-form'),sign=button('#note-form [data-action="sign"]');
   const missing=note&&sign&&typeof noteMissingForSign==='function'?noteMissingForSign(note):[];
@@ -3171,6 +3192,8 @@ function encounterStepsSync(){
   encounterStepMove(status,claimStatus);
   const paymentLocked=!model.signed||s.account?.status!=='posted';
   const canCollect=encounterStepPayments(body(three),revenue,status,s,model,paymentLocked);
+  if(collectDialog?.open&&currentEncounterCollect(collectSession.encounter))
+   paintEncounterCollectModal(hostedCopayStateFor(collectSession.encounter.appointment));
   const roomingHost=$('visit-rooming');
   if(roomingBlock){
    let warnings=roomingBlock.querySelector('[data-signed-intake-warnings]');

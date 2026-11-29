@@ -23,6 +23,7 @@ function fixture(){
   api:async(...args)=>{calls.push(args);throw new Error('unexpected provider call');}};
  vm.createContext(context);
  vm.runInContext(displaySource,context);
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'..','web','visit-billing.js'),'utf8'),context);
  vm.runInContext(source,context);
  return {context,calls,run:code=>vm.runInContext(code,context)};
 }
@@ -47,20 +48,20 @@ const history={items:[{version:1,created_at:'2026-11-11T15:30:00Z',reason:'Claim
  const f=fixture();
 
  // A sent claim waiting on the payer: created, sent, and one plain status line.
- const waiting=f.context.buildClaimTimeline({claim:claim(),tracking:detail().tracking,history:[...history.items],now:NOW});
+ const waiting=f.context.buildClaimTimeline({claim:claim({payer_control_number:''}),tracking:detail().tracking,history:[...history.items],now:NOW});
  eq(waiting.steps.map(step=>step.label),['Created','Sent to the clearinghouse']);
  assert.strictEqual(waiting.steps[1].detail,'File 000000421 · Claim.MD');
- assert.match(waiting.current,/Waiting on the insurance company since Nov 12, 2026, 6 days/);
- assert.strictEqual(waiting.identifiers.payerControlNumber,'ICN-998877');
+ assert.match(waiting.current,/Received by the clearinghouse since Nov 12, 2026, 6 days\. Waiting for payer acceptance\./);
  eq(waiting.steps.map(step=>step.at),['2026-11-11T15:30:00.000Z','2026-11-12T09:00:00.000Z']);
 
  // A Claim.MD rejection keeps the provider's own words and the day count.
- const rejected=f.context.buildClaimTimeline({claim:claim({status:'rejected'}),history:[...history.items],now:NOW,
+ const rejected=f.context.buildClaimTimeline({claim:claim({status:'rejected',payer_control_number:''}),history:[...history.items],now:NOW,
   tracking:{submissions:[sent],reports:[{received_at:'2026-11-14T10:00:00Z',evidence:{status:'R',senderid:'CLMMD',sender_name:'Claim.MD',message:{message:'Missing rendering provider NPI'},claimmd_id:'902000001'}}]}});
  const rejection=rejected.steps.at(-1);
  assert.strictEqual(rejection.label,'Rejected by the clearinghouse');
  assert.strictEqual(rejection.detail,'Missing rendering provider NPI');
- assert.match(rejected.current,/Rejected since Nov 14, 2026, 4 days\. Missing rendering provider NPI/);
+ assert.match(rejected.current,/Returned before payer acceptance since Nov 14, 2026, 4 days\./);
+ assert.match(rejected.current,/Missing rendering provider NPI/);
  assert.strictEqual(rejected.identifiers.claimMdClaimId,'902000001');
 
  // Forwarded to the payer, then accepted by the payer with its claim number.
@@ -68,19 +69,32 @@ const history={items:[{version:1,created_at:'2026-11-11T15:30:00Z',reason:'Claim
   tracking:{submissions:[sent],reports:[
    {received_at:'2026-11-12T11:00:00Z',evidence:{status:'A',senderid:'CLMMD',sender_name:'Claim.MD',message:{status:'A',message:'Acknowledged'}}},
    {received_at:'2026-11-15T08:00:00Z',evidence:{status:'A',senderid:'P7',sender_name:'Synthetic Health Plan',sender_icn:'ICN-998877',message:{message:'Claim accepted'}}}]}});
- eq(forwarded.steps.map(step=>step.label).slice(2),['Received by the clearinghouse','Forwarded to the insurance company']);
- assert.match(forwarded.current,/Waiting on the insurance company since Nov 15, 2026, 3 days/);
+ eq(forwarded.steps.map(step=>step.label).slice(2),['Received by the clearinghouse','Accepted by Synthetic Health Plan']);
+ assert.match(forwarded.current,/Accepted by the payer since Nov 15, 2026, 3 days\. Waiting for the insurer’s remittance\./);
+ assert.strictEqual(forwarded.identifiers.payerControlNumber,'ICN-998877');
 
- // Claim.MD holds a claim that needs correcting: the message status W wins over claim-level A.
- const held=f.context.buildClaimTimeline({claim:claim({status:'submitted'}),now:NOW,history:[...history.items],
-  tracking:{submissions:[sent],reports:[{received_at:'2026-11-12T11:00:00Z',evidence:{status:'A',senderid:'CLMMD',sender_name:'Claim.MD',message:{status:'W',message:'NCCI - Procedure Code 11111 requires an appropriate modifier when procedure 22222 present.'}}}]}});
+ // A current hold can outrank a historical payer acceptance. The saved projection is the
+ // source of that hold; the same warning remains in history after the hold is cleared.
+ const heldClaim=claim({status:'accepted'});
+ const heldPosition={needs_correction:true,correction:{at:'2026-11-12T11:00:00Z'}};
+ const heldInput={claim:heldClaim,claimmd_position:heldPosition,now:NOW,history:[...history.items],
+  tracking:{submissions:[sent],reports:[{received_at:'2026-11-12T11:00:00Z',evidence:{status:'A',senderid:'CLMMD',sender_name:'Claim.MD',message:{status:'W',message:'NCCI - Procedure Code 11111 requires an appropriate modifier when procedure 22222 present.'}}}]}};
+ const held=f.context.buildClaimTimeline(heldInput);
  const heldStep=held.steps.at(-1);
- assert.strictEqual(heldStep.label,'The clearinghouse found a problem');
+ assert.strictEqual(heldStep.label,'Warning from Claim.MD');
  assert.match(heldStep.detail,/NCCI - Procedure Code/);
- assert.match(heldStep.detail,/Nothing has gone to the insurer\. Correct the claim and send it again\./);
+ assert.match(held.current,/^Held by Claim\.MD since Nov 12, 2026, 6 days\. Review the Claim\.MD response\.$/);
+ assert.doesNotMatch(heldStep.detail,/send it again|Nothing has gone to the insurer/);
  assert.ok(!held.steps.some(step=>/Accepted|Forwarded/.test(step.label)));
- // A payer sender with a payer claim number stays accepted by the payer.
- assert.ok(forwarded.steps.some(step=>/Forwarded to the insurance/.test(step.label)));
+ const settled=f.context.buildClaimTimeline({...heldInput,claimmd_position:{needs_correction:false}});
+ assert.match(settled.current,/^Accepted by the payer /);
+ assert.strictEqual(settled.steps.at(-1).label,heldStep.label);
+ assert.match(f.context.buildClaimTimeline({...heldInput,claim:{...heldClaim,status:'void'}}).current,/canceled/);
+ assert.match(f.context.buildClaimTimeline({...heldInput,claim:{...heldClaim,status:'rejected'}}).current,/returned after payer acceptance/);
+ const pending=f.context.buildClaimTimeline({claim:claim({status:'submitted',payer_control_number:''}),now:NOW,
+  tracking:{submissions:[{status:'prepared',delivery_job:{id:'job',status:'unknown',created_at:sent.created_at}}]}});
+ assert.match(pending.current,/^Delivery unconfirmed .*Check the existing attempt for a receipt\./);
+ assert.doesNotMatch(pending.current,/payer acceptance|waiting on/i);
  assert.strictEqual(f.context.timelineClaimMdStatusText({status:'A',senderid:'P7',sender_name:'Synthetic Health Plan',sender_icn:'X1',message:{status:'A',message:'ok'}}).accepted,true);
  // The Claim.MD claim ID is also found in the delivery receipt reference.
  assert.strictEqual(f.context.claimMdClaimId([],{reports:[]},[{evidence:{receipt_reference:'claimmd-claim:902000777'}}]),'902000777');
@@ -133,6 +147,10 @@ const history={items:[{version:1,created_at:'2026-11-11T15:30:00Z',reason:'Claim
   era:{remittance:{id:'era-2',status:'posted',trace:'TRACE-89',payment_date:'2026-11-15'},row:{status:'22',paid_cents:8000,patient_responsibility_cents:0,adjustments:[]}}});
  assert.ok(reversed.steps.some(step=>step.label==='Payment reversed'));
  assert.match(reversed.current,/The payer reversed the payment since Nov 15, 2026, 3 days/);
+ const denied=f.context.buildClaimTimeline({claim:claim({status:'adjudicated'}),now:NOW,
+  tracking:{payer_denied:true,remittance_posted:true,paid_cents:0}});
+ assert.match(denied.current,/^Payer denial\. Review the payer’s decision/);
+ assert.doesNotMatch(denied.current,/paid|waiting/i);
 
  // Rendering: one large line, copyable identifiers, no bare JSON in the body.
  const html=f.context.claimTimelineMarkup(paid);
@@ -175,6 +193,8 @@ const history={items:[{version:1,created_at:'2026-11-11T15:30:00Z',reason:'Claim
  const offline=await f.run(`claimTimelineSection(${JSON.stringify(claim())},${JSON.stringify(detail())},${JSON.stringify(history)},{now:new Date(${NOW.getTime()}),api:stubApi,connection:null,refresh:true})`);
  assert.match(offline,/could not be loaded/);
   assert.ok(!/undefined|\[object Object\]|NaN/.test(offline),offline);
+ const heldSection=await f.context.claimTimelineSection(heldClaim,{claimmd_position:heldPosition},history,{now:NOW,api:f.context.stubApi,connection:null});
+ assert.match(heldSection,/<h3 data-claim-timeline-title="Held by Claim\.MD">Held by Claim\.MD.*Review the Claim\.MD response\.<\/h3>/);
  // A provider record naming a different claim never joins this claim's timeline.
  assert.ok(!section.includes('Another patient note'),section);
  // Matching is by claim identity, and a bare provider claim ID is never guessed at:

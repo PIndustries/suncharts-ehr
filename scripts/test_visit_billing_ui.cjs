@@ -56,7 +56,7 @@ const states=[
   [visitSummary({claim:{status:'draft'}}),'Review claim for Synthetic Medicare PPO','Review claim','data-visit-review-open="account"',/Open the claim to check it before sending\./],
  [visitSummary({state:'waiting_insurer',waiting_on:'insurer',insurance:{status:'waiting',sent_on:'2026-11-12'},claim:{status:'submitted',sent_on:'2026-11-12'}}),'Waiting on insurer','Check claim status','data-revenue-claim="claim"',/Claim sent Nov 12, 2026\. Waiting for the payer’s decision./],
  [visitSummary({state:'claimmd_received',waiting_on:'insurer',insurance:{status:'received'},claim:{status:'submitted'}}),'Claim.MD received','Check claim status','data-revenue-claim="claim"',/Waiting for payer acceptance\./],
- [visitSummary({state:'waiting_insurer',waiting_on:'insurer',insurance:{status:'waiting'},claim:{status:'accepted'}}),'Accepted by the payer','Check claim status','data-revenue-claim="claim"',/Waiting for the payer’s decision\./],
+ [visitSummary({state:'waiting_insurer',waiting_on:'insurer',insurance:{status:'waiting'},claim:{status:'accepted'}}),'Accepted by the payer','Check claim status','data-revenue-claim="claim"',/Waiting for the insurer’s remittance\./],
  [visitSummary({state:'post_response',insurance:{status:'waiting'},claim:{status:'submitted',response_to_review:'era-1'}}),'Insurer response needs review','Review insurer payment','data-revenue-remittance="era-1"',/post it to this encounter/],
  [visitSummary({state:'claim_rejected',insurance:{status:'rejected'},claim:{status:'rejected'}}),'Returned before payer acceptance','Review returned claim','data-revenue-claim="claim"',/Review the return reason and correct the claim before resubmitting/],
  [visitSummary({state:'denied',insurance:{status:'denied'},claim:{status:'adjudicated',answer:{denied:true}}}),'Payer denial','Review payer decision','data-revenue-claim="claim"',/Review the payer’s decision/],
@@ -250,6 +250,15 @@ assert.equal(ctx.visitBillingClaimState({status:'rejected'}),'Returned before pa
 assert.equal(ctx.visitBillingClaimState({status:'rejected',payer_acceptance_recorded:true}),'Claim returned after payer acceptance');
 assert.equal(ctx.visitBillingClaimState({status:'adjudicated',payer_denied:true}),'Payer denial');
 assert.equal(ctx.visitBillingClaimState({status:'adjudicated'}),'Payer response received');assert.equal(ctx.visitBillingClaimState({status:'submitted',crossover_tracking_only:true}),'Secondary insurer answered');
+const heldSummary=visitSummary({state:'claimmd_correction',claim:{status:'accepted',claimmd_position:{needs_correction:true,correction:{message:'Procedure 11111 requires a modifier.'}}}});
+assert.equal(ctx.visitBillingStatus(heldSummary).headline,'Held by Claim.MD');
+assert.equal(ctx.visitBillingStatus(heldSummary).detail,'Review the Claim.MD response.');
+assert.equal(ctx.visitSignedClaimStage(heldSummary).title,'Held by Claim.MD');
+assert.equal(ctx.visitSignedClaimStage(heldSummary,{claim:heldSummary.claim,claimmd_position:{needs_correction:false}}).title,'Accepted by the payer');
+const uncertainSummary=visitSummary({state:'waiting_insurer',claim:{status:'submitted'}});
+const uncertainStage=ctx.visitSignedClaimStage(uncertainSummary,{claim:uncertainSummary.claim,delivery_attempt:{outcome:'waiting'}});
+assert.equal(uncertainStage.title,'Delivery unconfirmed');
+assert.equal(uncertainStage.next,'Check the existing attempt for a receipt.');
 assert.equal(ctx.visitBillingStateName('waiting_insurer'),'Waiting on insurer');assert.equal(ctx.visitBillingStateName('send_claim'),ctx.visitBillingClaimState({status:'draft'}),'one vocabulary for the card and the claims list');
 // A posted visit's charge status says "Posted", never "Charges are final", in the card, its
 // breakdown, the state name list and the history line.

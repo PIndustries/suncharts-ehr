@@ -2,7 +2,7 @@
 'use strict';
 let billingOrganizationState=null;
 function renderBillingOrganizationAdminEntry(){return '<button type="button" data-billing-organizations>Billing organizations</button>';}
-async function showBillingOrganizations(){
+async function showBillingOrganizations(origin=$('billing-organizations')?.claimFixOrigin){
  if(me?.role!=='owner')throw new Error('Only a practice owner can manage billing organizations.');
  const identity=me;showTool('Practice administration');$('tools').innerHTML='<section id="billing-organizations" class="panel"><p>Loading billing organizations…</p></section>';$('tools').hidden=false;
  const host=$('billing-organizations'),data=await api('/api/v1/practice/billing-organizations');
@@ -10,6 +10,7 @@ async function showBillingOrganizations(){
  const state={identity,host,items:data.items};billingOrganizationState=state;
  host.innerHTML=`<div class="section-head"><div><h2>Billing organizations</h2><p>The legal name and tax ID the practice bills insurance under.</p></div><button type="button" data-billing-org-back>Back to practice administration</button> <button type="button" data-billing-org-providers>Providers</button></div><p class="muted">Tax IDs are stored encrypted. Only the last four digits are shown.</p><button type="button" class="primary" data-billing-org-new>Add billing organization</button><table class="billing-table"><thead><tr><th>Name</th><th>Tax identity</th><th>Status</th><th>Actions</th></tr></thead><tbody>${data.items.map(row=>`<tr><td>${esc(row.name)}</td><td>${esc(row.tax_id_type==='E'?'EIN':'SSN')} ending ${esc(row.tax_id_last4)}${row.npi?`<br>NPI ${esc(row.npi)}`:''}</td><td>${row.active?'Active':'Inactive'}</td><td><button type="button" data-billing-org-edit="${esc(row.id)}">Edit</button> <button type="button" data-billing-org-history="${esc(row.id)}">History</button></td></tr>`).join('')||'<tr><td colspan="4">No billing organization yet.</td></tr>'}</tbody></table><div id="billing-org-editor"></div><div id="billing-org-history"></div>`;
  if(typeof practiceAdminFrame==='function')practiceAdminFrame('organizations');
+ if(origin?.identity===me){host.claimFixOrigin=origin;claimReturnBanner(host,origin);}
  if(!data.items.length)editBillingOrganization();
 }
 function billingOrganizationCurrent(state){return state&&billingOrganizationState===state&&state.identity===me&&$('billing-organizations')===state.host;}
@@ -34,7 +35,7 @@ async function openEncounterPracticeNpi(button){
  const providerId=button.dataset.claimProviderProfile,organizationId=button.dataset.claimBillingOrg;
  let field,explanation;
  if(providerId){
-  await showPracticeAdmin('providers');
+  await showPracticeAdmin('providers',false,button.claimFixOrigin);
   if(me!==owner||practiceAdminState?.tab!=='providers'||!$('practice-admin-panel'))return;
   const staff=practiceAdminState.staff.items.find(row=>row.id===providerId);
   const profile=practiceAdminState.providers.items.find(row=>row.id===providerId);
@@ -50,7 +51,7 @@ async function openEncounterPracticeNpi(button){
   field=form.elements.npi;
   explanation='Enter the NPI for the clinician who rendered this visit.';
  }else if(organizationId){
-  await showBillingOrganizations();
+  await showBillingOrganizations(button.claimFixOrigin);
   if(me!==owner||!billingOrganizationCurrent(billingOrganizationState))return;
   if(!billingOrganizationState.items.some(row=>row.id===organizationId))throw new Error('This billing organization is unavailable.');
   editBillingOrganization(organizationId);
@@ -67,8 +68,8 @@ async function openEncounterPracticeNpi(button){
 document.addEventListener('click',event=>{
  const button=event.target.closest('button');if(!button)return;
  if(button.dataset.claimProviderProfile||button.dataset.claimBillingOrg){event.preventDefault();run(()=>openEncounterPracticeNpi(button));return;}
- if(button.hasAttribute('data-billing-organizations')){event.preventDefault();run(showBillingOrganizations);return;}
- if(button.hasAttribute('data-practice-providers')){event.preventDefault();run(()=>showPracticeAdmin('providers'));return;}
+ if(button.hasAttribute('data-billing-organizations')){event.preventDefault();run(()=>showBillingOrganizations(button.claimFixOrigin));return;}
+ if(button.hasAttribute('data-practice-providers')){event.preventDefault();run(()=>showPracticeAdmin('providers',false,button.claimFixOrigin));return;}
  if(!button.closest('#billing-organizations'))return;
  if(button.hasAttribute('data-billing-org-providers'))run(()=>showPracticeAdmin('providers'));
  if(button.hasAttribute('data-billing-org-back'))run(()=>showPracticeAdmin());

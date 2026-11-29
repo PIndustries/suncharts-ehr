@@ -20,7 +20,7 @@ function rejectedClaim(over){
 // One fresh stub workspace per scenario: the claim screen, the claim editor, and the responses the
 // server sent with the claim.
 function workspace(replacement,extraDetail){
- const notices=[],chartSections=[],focuses=[],handlers={},nodes={};
+ const notices=[],chartSections=[],chartVisits=[],focuses=[],handlers={},nodes={};
  const heading={tabIndex:null,focus(options){focuses.push(Object.assign({field:'heading'},options));}};
  const form={values:{},elements:[],dataset:{request:'stable-request'},inserted:'',
   insertAdjacentHTML(position,html){this.inserted+=html;},
@@ -41,6 +41,7 @@ function workspace(replacement,extraDetail){
  const context={console,window:{},Map,Set,JSON,Date,Error,RegExp,Array,String,Object,Number,Boolean,Promise,Symbol,Intl,TypeError,Math,
   crypto:{randomUUID:()=>'stable-request'},
   document:{addEventListener:(type,handler)=>{handlers[type]=(handlers[type]||[]).concat(handler);},
+   createElement:()=>({dataset:{},isConnected:true,addEventListener(_,callback){this.click=callback;}}),
    querySelector:selector=>selector==='#claim-editor-form'?form:/name="member_id"/.test(selector)?{focus(options){focuses.push(Object.assign({field:'coverage-member_id'},options));}}:null,
    querySelectorAll:()=>[]},
   $:node,esc:v=>String(v==null?'':v),human:v=>String(v==null?'':v).split('_').join(' '),date:v=>String(v),displayDate:v=>String(v),displayStatus:v=>String(v),money:v=>String(v),
@@ -51,8 +52,8 @@ function workspace(replacement,extraDetail){
   showTool(){},showEraAutomation:async()=>{},showRecoupments:async()=>{},showEraBatches:async()=>{},loadClaimmdProviderDefaults:async()=>{},claimmdClaimProviderDefaults:()=>({}),
   me:{role:'billing_staff'},selected:'patient',chartSection:'visits',encounterSection:'charges',activeVisit:{id:'visit'},
   workspace:{patient:{id:'patient'},billing:{accounts:[account]},demographics:{patient_id:'patient',content:{}}},
-  setEncounterSection(){},notice:text=>notices.push(String(text)),showChartSection:key=>chartSections.push(key),
-  selectPatient:async()=>{},run:fn=>{context.pending=fn();return context.pending;},
+  setEncounterSection(){},notice:text=>notices.push(String(text)),showChartSection:key=>{context.chartSection=key;chartSections.push(key);},
+  selectPatient:async(patient,visit)=>chartVisits.push([patient,visit]),run:fn=>{context.pending=fn();return context.pending;},
   api:async url=>{
    if(url.endsWith('/history'))return {items:[]};
    if(/\/patients\/[^/]+\/billing$/.test(url))return {accounts:[account]};
@@ -67,7 +68,7 @@ function workspace(replacement,extraDetail){
  vm.createContext(context);
  vm.runInContext(fs.readFileSync('web/claim-problems.js','utf8'),context);
  vm.runInContext(fs.readFileSync('web/claims.js','utf8'),context);
- return {context,nodes,notices,chartSections,focuses,form,heading,
+ return {context,nodes,notices,chartSections,chartVisits,focuses,form,heading,
   async open(){await context.showClaimsWorkspace();await context.showClaim('claim');return this;}};
 }
 const open=(over,detail)=>workspace(rejectedClaim(over),detail).open();
@@ -107,7 +108,17 @@ const open=(over,detail)=>workspace(rejectedClaim(over),detail).open();
  await fixMember.context.beginClaimFix('claim','member_id');
  assert.deepEqual(fixMember.chartSections,['insurance'],'the insurance is opened, because that is where the member ID lives');
  assert.match(fixMember.notices.join(' '),/not typed into the claim/i);
- assert.match(fixMember.notices.join(' '),/SYNCLAIM000000001/,'staff are told which claim to come back to');
+ assert.deepEqual(fixMember.chartVisits,[['patient','visit']],'the linked encounter stays selected');
+ let returnedClaimId;
+ fixMember.context.openWorklistClaim=async id=>{returnedClaimId=id;};
+ const back=fixMember.context.claimChartReturnButton();
+ assert.equal(back.dataset.returnToClaim,'claim');
+ fixMember.context.selected='other-patient';
+ assert.equal(fixMember.context.claimChartReturnButton(),null,'no return button on a different chart');
+ fixMember.context.selected='patient';
+ await back.click();
+ assert.equal(returnedClaimId,'claim','the same claim is reopened and checked again');
+ assert.equal(fixMember.context.claimChartReturnButton(),null,'the completed handoff is cleared');
  assert.match(fixMember.notices.join(' '),/new claim \(code 1\)/);
  assert.deepEqual(fixMember.focuses.at(-1),{field:'coverage-member_id',preventScroll:true},'focus lands on the member ID box');
 
@@ -158,7 +169,7 @@ const open=(over,detail)=>workspace(rejectedClaim(over),detail).open();
 
  // 9. Nothing in the fix flow may refuse staff outright.
  const claims=fs.readFileSync('web/claims.js','utf8');
- const flow=claims.slice(claims.indexOf('async function beginClaimFix'),claims.indexOf('async function reviewExistingClaimSubmission'));
+ const flow=claims.slice(claims.indexOf('async function beginClaimFix'),claims.indexOf('function claimFixMissingPlan'));
  assert.ok(flow.length>500,'the fix flow was found');
  assert.doesNotMatch(flow,/throw new Error/,'the fix flow warns instead of stopping staff');
 

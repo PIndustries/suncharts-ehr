@@ -73,4 +73,57 @@ vm.createContext(box);vm.runInContext(billing.slice(at,end+1),box);
 assert.deepEqual(plain(box.copaysForAppointment('a1').map(r=>[r.id,r.amount_cents])),[['r1',500],['r3',2000]]);
 assert.deepEqual(plain(box.copaysForAppointment('a2').map(r=>[r.id,r.amount_cents,r.payment_cents,r.appointment_id])),[['r3',2000,4000,'a2']]);
 assert.equal(box.copaysForAppointment('a3').length,0);
-console.log('ok collect several encounters');
+async function verifyCashRetry(){
+ const staff={tenant_id:'tenant',user_id:'staff'};
+ const firstVisit={id:'v1',appointment_id:'a1'};
+ const original={patient:'patient',visit:firstVisit.id,appointment:firstVisit.appointment_id,identity:staff};
+ const originalSession={encounter:original};
+ const first={request_id:'request-1',appointment_id:'a1',amount_cents:3000,payment_group_id:'group'};
+ const second={request_id:'request-2',appointment_id:'a2',amount_cents:2000,payment_group_id:'group'};
+ const plan={bodies:[first,second],saved:[],label:'cash'};
+ const recorded=new Map(),attempts=[],refreshed=[];
+ const tender={
+  selected:original.patient,me:staff,chartSection:'visits',activeVisit:firstVisit,
+  collectSession:originalSession,collectDialog:{contains:()=>true,dataset:{}},
+  hostedCopayStateFor:()=>({}),encounterCollectTenderAvailable:()=>true,paintActiveEncounterTender:()=>{},
+  refreshEncounterTender:async request=>refreshed.push(request),
+  api:async (target,method,body)=>{
+   assert.equal(target,'/api/v1/patients/patient/billing/copays');
+   assert.equal(method,'POST');
+   attempts.push(body);
+   if(recorded.has(body.request_id))return recorded.get(body.request_id);
+   const receipt={id:'receipt-'+body.appointment_id,patient_id:original.patient,appointment_id:body.appointment_id};
+   recorded.set(body.request_id,receipt);
+   if(body===second)throw new Error('Synthetic response lost after recording');
+   return receipt;
+  }
+ };
+ vm.createContext(tender);
+ const names=['encounterTenderKey','encounterTenderRequest','currentEncounterCollect',
+  'runEncounterCollectTender','executeEncounterTender','sendEncounterCash'];
+ const storage=source.match(/^const encounterTenderRequests=.*;$/m)[0];
+ vm.runInContext([storage,...names.map(pick)].join('\n'),tender);
+ const form={hasAttribute:key=>key==='data-encounter-collect',dataset:{appointment:'a1'}};
+ await assert.rejects(tender.runEncounterCollectTender(form,'cash',request=>tender.sendEncounterCash(request,plan)),/response lost/);
+ const pending=tender.encounterTenderRequest(original);
+ assert.equal(pending.retryCash,plan);
+ assert.deepEqual(attempts,[first,second]);
+ assert.equal(recorded.size,2);
+ assert.equal(plan.saved.length,1);
+
+ tender.activeVisit={id:'v2',appointment_id:'a2'};
+ assert.equal(tender.encounterTenderRequest({...original,visit:'v2',appointment:'a2'}),undefined);
+ assert.equal(tender.encounterTenderRequest({...original,visit:'other-visit'}),undefined);
+ assert.equal(tender.encounterTenderRequest({...original,identity:{...staff}}),undefined);
+ tender.activeVisit=firstVisit;
+ tender.collectSession={encounter:{...original}};
+ await tender.executeEncounterTender(pending,()=>tender.sendEncounterCash(pending,plan));
+ assert.deepEqual(attempts,[first,second,second]);
+ assert.equal(recorded.size,2);
+ assert.equal(plan.saved.length,2);
+ assert.equal(pending.retryCash,null);
+ assert.deepEqual(plain(pending.confirmedCash),{total:5000,label:'cash',group:'group',parts:2});
+ assert.deepEqual(refreshed,[pending]);
+}
+verifyCashRetry().then(()=>console.log('ok collect several encounters, including a lost split receipt'))
+ .catch(error=>{console.error(error);process.exitCode=1;});
