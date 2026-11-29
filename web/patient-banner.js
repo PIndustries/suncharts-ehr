@@ -158,7 +158,9 @@ function patientBannerMarkup(now=new Date()){
  let insurance=null,insuranceHtml='';
  if(coverages){
   if(coverages.length){
-   const primary=coverages[0],eligibility=patientBannerEligibility(primary,encounterDate),payer=patientBannerPayer(primary),plan=primary.content.plan_name,copay=!onEncounter&&Number.isSafeInteger(primary.content.copay_cents)?patientBannerMoney(primary.content.copay_cents).replace(/\.00$/,'')+' copay':'',more=coverages.length-1;
+   const primary=coverages[0],eligibility=patientBannerEligibility(primary,encounterDate),payer=patientBannerPayer(primary);
+   const planName=String(primary.content.plan_name||'').trim(),plan=planName.toLowerCase()===String(payer).trim().toLowerCase()?'':planName;
+   const copay=!onEncounter&&Number.isSafeInteger(primary.content.copay_cents)?patientBannerMoney(primary.content.copay_cents).replace(/\.00$/,'')+' copay':'',more=coverages.length-1;
    insurance={eligibility};
    const title=[`${displayStatus(primary.content.priority)} insurance: ${payer}${plan?' · '+plan:''}`,eligibility?.title,copay,more?`${displayCount(more,'more coverage')}: ${coverages.slice(1).map(patientBannerPayer).join(', ')}`:'','Open Insurance.'].filter(Boolean).join('. ');
    insuranceHtml=item('insurance','data-chart-section="insurance"',`<span class="patient-banner-text"><b>${esc(payer)}</b>${plan?` <span class="patient-banner-plan patient-banner-wide">${esc(plan)}</span>`:''}</span>${eligibility?`<span class="eligibility-pill patient-banner-pill ${eligibility.state==='none'?'':eligibility.state}" data-eligibility-state="${eligibility.state}"><span aria-hidden="true">${eligibility.icon}</span> ${esc(eligibility.label)}</span>`:''}${copay?`<span class="patient-banner-sub patient-banner-mid">${esc(copay)}</span>`:''}${more?`<span class="patient-banner-sub patient-banner-more-count">+${more} more</span>`:''}`,title,'patient-banner-insurance');

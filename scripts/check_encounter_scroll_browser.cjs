@@ -455,6 +455,10 @@ async function checkBillingSections(page, scenario, refreshBilling, screenshotPr
     const toggle=group+' [data-chart-group-toggle]';
     if(rail||await page.$eval(toggle,button=>button.getAttribute('aria-expanded')==='false'))await page.locator(toggle).click();
     const panel=rail?'[data-chart-group-flyout][open]':group;
+    if(!rail)await page.waitForFunction(selector=>{
+      const panel=document.querySelector(selector);
+      return panel&&panel.getAnimations().every(animation=>animation.playState!=='running');
+    },{},group+' .frame-chart-group-panel');
     await page.locator(panel+' [data-chart-section="insurance"]').click();
   }
   await page.waitForSelector('[data-new-coverage]',{visible:true});
@@ -695,7 +699,7 @@ async function run(browser, viewport, reducedMotion, failures, scenario = 'blank
       return;
     }
     if(scenario==='early-copay'){
-      const quick='[data-encounter-early-payment]:not([hidden])';
+      const quick='[data-step-payment] [data-visit-collect]';
       const sheet='dialog.collect-sheet[open]';
       await page.waitForSelector(quick,{visible:true});
       assert.equal(await page.$eval(quick,b=>b.innerText),'Take $25.00 copay');
@@ -707,7 +711,7 @@ async function run(browser, viewport, reducedMotion, failures, scenario = 'blank
       await page.waitForSelector(sheet,{hidden:true});
       assert.equal(await page.$eval('[data-payment-summary]',p=>p.innerText),'Copay due $25.00');
       assert.deepEqual(errors,[],'Opening and closing early payment makes no writes');
-      console.log('PASS early copay: one click from Visit opens one prefilled amount while the note and claim are still outstanding.');
+      console.log('PASS early copay: one click in Payment opens one prefilled amount while the note and claim are still outstanding.');
       return;
     }
     if(scenario==='first-procedures'){

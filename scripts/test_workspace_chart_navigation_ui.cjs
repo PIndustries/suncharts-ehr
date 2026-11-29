@@ -42,7 +42,7 @@ async function main(){
  let tabs=plain(evaluate('configuredChartTabs(Object.entries(chartTabLabels))'));tabs.splice(tabs.findIndex(([key])=>key==='billing'),0,['insurance','Insurance']);context.tabs=tabs;
  const html=evaluate('chartNavigation(tabs)');
  assert.deepEqual([...html.matchAll(/data-chart-section="([^"]+)"/g)].map(match=>match[1]),['orders','overview','profile','vitals','insurance','billing','visits','documents','history','functional_status','specialty_care']);
- assert.match(html,/frame-chart-select/);assert.match(html,/data-sidebar-collapsed="true"/);
+ assert.match(html,/frame-chart-select/);assert.match(html,/data-sidebar-collapsed="false"/);
  for(const group of ['Care tools','Patient chart','Billing','History &amp; records'])assert.match(html,new RegExp(`data-chart-sidebar-group="${group}"`));
  assert.match(html,/aria-label="Profile"/);assert.deepEqual([...html.matchAll(/data-clinical-focus="([^"]+)"/g)].map(m=>m[1]),['problem','allergy','medication']);
  assert.doesNotMatch(html,/data-chart-section="checkout"/,'checkout belongs to the selected encounter');

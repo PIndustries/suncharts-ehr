@@ -158,7 +158,7 @@ async function checkClaimResponse(browser,viewport,returned=false,held=false){
  try{
   await page.goto(origin+'/#/patients/'+patient.id+'/encounter/'+visit.id+'/visit');
   const summarySelector='[data-encounter-step-number="1"] [data-signed-claim-summary]';
-  const trigger=held?'[data-guide-claim] [data-encounter-next]:not([hidden])':summarySelector+' [data-open-signed-claim-details]';
+  const trigger=held?'[data-encounter-claim-status] [data-encounter-next]':summarySelector+' [data-open-signed-claim-details]';
   const details='dialog[data-signed-claim-details][open]',editor='dialog[data-visit-denial-editor][open]';
   await page.waitForSelector(trigger,{visible:true});
   if(held){
@@ -228,7 +228,7 @@ async function checkClaimResponse(browser,viewport,returned=false,held=false){
    assert.equal(await page.$eval('[data-insurer-payment-summary]',node=>node.textContent),'Insurer payment pending claim correction');
    const activity=details+' [data-signed-claim-activity]';
    assert.equal(await page.$eval(activity,n=>n.open),false);
-   assert.equal(await page.$eval(details+' [data-signed-claim-other]',n=>n.open),false);
+   assert.equal(await page.$(details+' [data-signed-claim-other]'),null);
    const primary=stage+' [data-signed-claim-review="response"]';
    assert.equal(await page.$$eval(stage+' button',nodes=>nodes.length),1);
    const geometry=await page.$eval(details,n=>{
@@ -409,7 +409,7 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
   const start=canceledSource==='worklist'?'/claims':canceledSource==='history'?'/claims/'+original.id:
    '/patients/'+patient.id+'/encounter/'+signed.id+'/'+section;
   await page.goto(origin+'/#'+start);
-  const trigger='[data-guide-claim] [data-encounter-next]:not([hidden])';
+  const trigger='[data-encounter-claim-status] [data-encounter-next]';
   const dialog='dialog[data-signed-claim-details][open]',overview=dialog+' [data-signed-claim-overview]';
   const send=overview+' [data-signed-claim-send]',preview=dialog+' [data-encounter-claim-form]';
   const claimDetails=dialog+' [data-signed-claim-all-fields] > summary';
@@ -418,7 +418,7 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
    if(canceledSource==='encounter'){
     const next='[data-encounter-next]';
     await page.waitForFunction(selector=>document.querySelector(selector)?.textContent==='Resubmit claim',{},next);
-    await page.waitForSelector('[data-visit-claim-resend][data-encounter-next-source]',{visible:true});
+    await page.waitForSelector('[data-visit-claim-resend][data-encounter-next]',{visible:true});
     // A charge deep link can start below the toolbar on mobile.
     action=viewport.isMobile&&delegated?'[data-visit-claim-resend]':next;
    }else{
@@ -442,7 +442,7 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
     const form=dialog+' #claimmd-submit-form';
     await page.locator(review).click();
     await page.waitForSelector(form,{visible:true});
-    assert.deepEqual(await page.$$eval(form+' input[required][type=checkbox]',boxes=>boxes.map(box=>box.checked)),[false,false,false,false]);
+    assert.deepEqual(await page.$$eval(form+' input[required][type=checkbox]',boxes=>boxes.map(box=>box.checked)),[false]);
    }else{
     assert.match(await page.$eval(dialog+' #signed-claim-attestation',node=>node.innerText),/By selecting Send claim to Claim.MD, I confirm the provider signature is on file/);
     await page.$eval(review,button=>button.click());
@@ -455,6 +455,18 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
    return;
   }
   await page.waitForSelector(trigger,{visible:true});
+  const sections=await page.$eval(trigger,button=>{
+   const top=selector=>document.querySelector(selector).getBoundingClientRect().top;
+   return {
+    note:top('#note-form'),
+    codes:top('[data-encounter-codes-summary]'),
+    claim:button.getBoundingClientRect().top,
+    payment:top('[data-step-payment]'),
+    actions:document.querySelectorAll('[data-encounter-next]').length
+   };
+  });
+  assert(sections.note<sections.codes&&sections.codes<sections.claim&&sections.claim<sections.payment,JSON.stringify(sections));
+  assert.equal(sections.actions,1,'the claim action appears only where the claim is shown');
   await page.click(trigger);
   if(blocked){
    const edit=overview+' [data-signed-claim-edit-ready]';
@@ -503,7 +515,8 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
    await page.waitForSelector(form,{visible:true});
    assert.equal(await page.$$eval('dialog[open]',nodes=>nodes.length),1,'the existing consent form stays in the same review sheet');
    assert.doesNotMatch(await page.$eval(form,node=>node.innerText),/Save claim file without sending/);
-   assert.deepEqual(await page.$eval(form,(node,fields)=>fields.map(name=>[node.elements[name].required,node.elements[name].checked]),permissions),permissions.map(()=>[true,false]));
+   const consent=form+' [name="claim_review_confirmed"]';
+   assert.deepEqual(await page.$eval(consent,input=>[input.required,input.checked]),[true,false]);
    assert.deepEqual(writes.map(item=>item.route),viewport.isMobile?[claimEndpoint+'/actions']:[],'opening consent only releases an explicitly selected draft to ready');
    if(viewport.isMobile){
     await page.locator(dialog+' [data-signed-claim-native-back]').click();
@@ -518,7 +531,7 @@ async function checkReadyClaim(browser,viewport,delegated=false,canceled=false,c
     const queue=form+' [name="claimmd_action"][value="queue"]';
     await page.locator(queue).click();
     assert.deepEqual(writes,[],'unchecked attestations block the final action');
-    for(const name of permissions)await page.locator(form+' [name="'+name+'"]').click();
+    await page.locator(consent).click();
     await page.locator(queue).click();
     await page.waitForFunction(()=>document.querySelector('.signed-claim-dialog .signed-claim-stage')?.innerText.includes('Queued for Claim.MD'));
     assert.equal(await page.$(queue),null);
