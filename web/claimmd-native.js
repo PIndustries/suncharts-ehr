@@ -39,10 +39,11 @@ function claimMdClaimLifecycle(claim,detail={},history={items:[]},{responsesOpen
  if(claim.snapshot?.coordination_of_benefits?.crossover){const source=claim.snapshot.coordination_of_benefits.crossover;return `<section class="claim-lifecycle" aria-label="Crossover lifecycle"><h3>Secondary insurance (crossover)</h3><p>The primary payer forwarded this claim to the secondary payer. The secondary payment (835) dated ${esc(source.payment_date)} is linked here, so no duplicate claim was sent.</p><p>${detail.tracking?.remittance_posted?'The secondary payment is posted. Check the account balance and any patient share.':'The secondary payment is not posted yet. Review it before posting.'}</p><p class="muted">A denial or a missing patient responsibility (PR) amount does not change what the patient owes.</p></section>`;}
 
  const status=String(claim.status||'draft').toLowerCase(),connected=!!claimMdConnectionState?.connected,tracking=detail.tracking||{};
- const needsCorrection=typeof claimMdNeedsCorrection==='function'&&claimMdNeedsCorrection(claim,detail);
+ const progress=typeof visitBillingClaimProgress==='function'?visitBillingClaimProgress(claim,detail):null;
+ const needsCorrection=progress?progress.key==='held':typeof claimMdNeedsCorrection==='function'&&claimMdNeedsCorrection(claim,detail);
  const hasCoverage=!!claim.snapshot?.account?.coverage_snapshot,eligibility=tracking.eligibility;
  const submissions=tracking.submissions||[],reports=tracking.reports||[];
- const delivered=submissions.some(item=>item.status==='delivered'),externalSubmitted=tracking.external_submission_recorded===true||(history.items||[]).some(item=>item.evidence?.action==='record_submission');
+ const delivered=progress?.key==='received'||submissions.some(item=>item.status==='delivered'),externalSubmitted=tracking.external_submission_recorded===true||(history.items||[]).some(item=>item.evidence?.action==='record_submission');
  const prepared=['ready','submitted','accepted','rejected','adjudicated'].includes(status)&&!detail.preflight_issues?.length;
  const remittancePosted=tracking.remittance_posted===true;
  const paymentPosted=remittancePosted&&tracking.paid_cents>0&&!tracking.payer_denied;
@@ -53,14 +54,15 @@ function claimMdClaimLifecycle(claim,detail={},history={items:[]},{responsesOpen
   {label:'Insurance on claim',todo:'Add insurance',done:hasCoverage,detail:hasCoverage?'Insurance is on this claim. Eligibility is checked separately.':'Add insurance for this encounter date.'},
   {label:'Eligibility checked',todo:'Check eligibility',done:eligibility?.status==='completed',detail:eligibility?`${eligibility.status==='completed'?'Eligibility response received':human(eligibility.status)} for ${eligibility.service_date}. Eligibility does not guarantee payment.`:'Eligibility has not been checked for this insurance and visit date.'},
   {label:'Claim ready',todo:'Finish the claim',done:prepared,detail:fixCount?`${fixCount} thing${fixCount===1?'':'s'} to fix before sending.`:prepared?'Claim is ready.':'Check the codes, provider, subscriber and charges.'},
-  {label:'Sent to clearinghouse',todo:'Send to the clearinghouse',done:needsCorrection||delivered||externalSubmitted,detail:needsCorrection?'Claim.MD received the claim.':delivered?(status==='submitted'?'The clearinghouse received the claim. The payer still has to accept it.':'The clearinghouse received the claim.'):externalSubmitted?'Staff recorded that this claim was sent outside SunCharts.':submissions.length?'Claim file prepared. Not confirmed as received yet.':connected?'Not sent yet.':'Connect a clearinghouse in Claim connections to send this claim.'},
+  {label:'Sent to clearinghouse',todo:'Send to the clearinghouse',done:needsCorrection||delivered||externalSubmitted,detail:needsCorrection?'Claim.MD received the claim.':delivered?'The clearinghouse received the claim.':externalSubmitted?'Staff recorded that this claim was sent outside SunCharts.':submissions.length?'Claim file prepared. Not confirmed as received yet.':connected?'Not sent yet.':'Connect a clearinghouse in Claim connections to send this claim.'},
   needsCorrection
-   ?{label:'Clearinghouse correction',todo:'Needs correcting',done:false,detail:'Claim.MD is holding the claim for correction.'}
-   :{label:status==='rejected'?'Claim returned':'Payer response',todo:'Waiting for the payer',done:['accepted','rejected','adjudicated'].includes(status)||remittancePosted,detail:status==='rejected'?'The return reason is shown below.':status==='accepted'?'The payer accepted the claim.':delivered&&reports.length?'The clearinghouse received the claim. Waiting for the payer.':'Waiting for a response to this claim.'},
+   ?{label:'Clearinghouse correction',todo:progress?.title||'Needs correcting',done:false,detail:'Claim.MD is holding the claim for correction.'}
+   :{label:status==='rejected'?'Claim returned':'Payer response',todo:'Waiting for the payer',done:['accepted','rejected','adjudicated'].includes(status)||remittancePosted,detail:status==='rejected'?'The return reason is shown below.':progress?.key==='denied'?'The payer denied the claim.':status==='adjudicated'?'The payer processed the claim.':status==='accepted'?'The payer accepted the claim.':progress?.key==='received'?progress.next:delivered&&reports.length?'The clearinghouse received the claim. Waiting for the payer.':'Waiting for a response to this claim.'},
   {label:remittancePosted?postingLabel:'Insurance payment',todo:'Review the remittance',done:remittancePosted,detail:remittancePosted?'Review the posted response and the current balance.':'No insurance payment posted yet.'}
  ];
- const current=needsCorrection?4:!hasCoverage?0:!prepared?2:!delivered&&!externalSubmitted?3:['rejected','void'].includes(status)?-1:!reports.length?4:status==='submitted'?4:tracking.remittance_posted?-1:5;
- const next=needsCorrection?'Review the Claim.MD response.':status==='draft'?(detail.preflight_issues?.length?'Fill in what is listed under Before this can be sent, then send.':'Check the details, then continue to send.'):status==='ready'&&submissions.some(item=>item.status==='prepared')?'A claim file is already prepared. Open it to send it or to check its delivery.':status==='ready'&&!delivered&&!externalSubmitted?(connected?'Send this claim to the clearinghouse.':'Connect a clearinghouse in Claim connections to send this claim.'):status==='rejected'?'Read the reason below, then fix and resend the claim.':status==='accepted'&&!remittancePosted?'Waiting for the insurer’s remittance.':remittancePosted?'Check the posted response, adjustments and the patient balance.':reports.length?'Read the response on this page. Review the remittance when it arrives.':'Waiting for the clearinghouse or payer.';
+ const current=needsCorrection?4:['rejected','void'].includes(status)||remittancePosted?-1:
+  ['accepted','adjudicated'].includes(status)?5:delivered||externalSubmitted?4:!hasCoverage?0:!prepared?2:3;
+ const next=progress?.next||(needsCorrection?'Review the Claim.MD response.':status==='draft'?(detail.preflight_issues?.length?'Fill in what is listed under Before this can be sent, then send.':'Check the details, then continue to send.'):status==='ready'&&submissions.some(item=>item.status==='prepared')?'A claim file is already prepared. Open it to send it or to check its delivery.':status==='ready'&&!delivered&&!externalSubmitted?(connected?'Send this claim to the clearinghouse.':'Connect a clearinghouse in Claim connections to send this claim.'):status==='rejected'?'Read the reason below, then fix and resend the claim.':remittancePosted?'Check the posted response, adjustments and the patient balance.':status==='accepted'?'Waiting for the insurer’s remittance.':'Waiting for the clearinghouse or payer.');
  // A thin bar of six steps beside the claim's name; each step's words show on hover or focus,
  // and one line says where the claim is and what to do. Status checks fold away unless the
  // insurer or clearinghouse has answered.
@@ -69,7 +71,7 @@ function claimMdClaimLifecycle(claim,detail={},history={items:[]},{responsesOpen
  if(typeof patientBannerClaimSet==='function')patientBannerClaimSet(claim,barHtml,stages[at]?`${stages.filter(stage=>stage.done).length} of ${stages.length} done · Now: ${stages[at].todo}`:now.label);
  const connection=claimMdConnectionState?.active?.id?`<button type="button" data-claimmd-operations="${esc(claimMdConnectionState.active.id)}">Open clearinghouse activity</button>`:
   claimMdConnectionState?.connected===false&&!delivered&&!externalSubmitted?'<span class="pill">Clearinghouse not connected</span>':'';
- return `<section class="claim-lifecycle claim-progress-compact" aria-label="Claim progress">${barHtml}<p class="claim-progress-now"><b>${esc(now.todo?`Now: ${now.todo}`:now.label)}</b> · ${esc(next)}</p><details class="claim-progress-more"${(responsesOpen??(answered||needsCorrection))?' open':''}><summary>Status checks and responses</summary>${claimMdTrackingSummary(tracking,claim.id)}<p class="muted">A response that could not be matched to a claim automatically is listed under Clearinghouse activity.</p>${connection}</details></section>`;
+ return `<section class="claim-lifecycle claim-progress-compact" aria-label="Claim progress">${barHtml}<p class="claim-progress-now"><b>${esc(progress?.next?`Now: ${progress.title}`:now.todo?`Now: ${now.todo}`:now.label)}</b> · ${esc(next)}</p><details class="claim-progress-more"${(responsesOpen??(answered||needsCorrection))?' open':''}><summary>Status checks and responses</summary>${claimMdTrackingSummary(tracking,claim.id)}<p class="muted">A response that could not be matched to a claim automatically is listed under Clearinghouse activity.</p>${connection}</details></section>`;
 }
 document.addEventListener('click',event=>{
  const button=event.target.closest('[data-claimmd-review-response]');if(!button)return;
@@ -134,13 +136,15 @@ function claimMdPublishSubmissionStatus(form,evidence,current){
  let timer,checking=false,remaining=5,attempt=evidence;
  const render=(detail=null)=>{
   const received=attempt.outcome==='delivered'&&attempt.receipt_reference;
-  const title=received?'Claim.MD received':attempt.outcome==='queued'?'Queued for Claim.MD':attempt.outcome==='blocked'?'Delivery needs review':'Delivery unconfirmed';
+  const progress=typeof visitBillingClaimProgress==='function'?visitBillingClaimProgress(detail?.claim||claim,{...detail,delivery_attempt:attempt}):null;
+  const title=progress?.title||(received?'Claim.MD received':attempt.outcome==='queued'?'Queued for Claim.MD':attempt.outcome==='blocked'?'Delivery needs review':'Delivery unconfirmed');
   const payer=detail?.claim?.status==='accepted'?'Accepted by the payer':
    detail?.claim?.status==='adjudicated'?'Payer response recorded':
    detail?.claim?.status==='rejected'||detail?.claimmd_position?.needs_correction?'Review the response in claim activity':'Waiting for payer response';
-  const message=received?'Receipt '+attempt.receipt_reference:
-   attempt.outcome==='queued'?'SunCharts is checking for the clearinghouse receipt.':'Check this attempt for a saved receipt.';
-  form.innerHTML=`<h3>${esc(title)}</h3><p role="status">${esc(message)}</p>${received?`<dl class="signed-claim-stage-facts"><div><dt>Payer status</dt><dd>${esc(payer)}</dd></div></dl>`:'<button type="button" class="primary" data-claimmd-attempt-check>Check delivery</button>'}
+  const message=progress?.next||(received?'Waiting for payer acceptance.':attempt.outcome==='queued'?'SunCharts is checking for the clearinghouse receipt.':'Check this attempt for a saved receipt.');
+  const facts=received?`<dl class="signed-claim-stage-facts"><div><dt>Clearinghouse receipt</dt><dd>${esc(attempt.receipt_reference)}</dd></div>${!progress?`<div><dt>Payer status</dt><dd>${esc(payer)}</dd></div>`:''}</dl>`:
+   !progress||['delivery_unconfirmed','delivery_blocked','queued'].includes(progress.key)?'<button type="button" class="primary" data-claimmd-attempt-check>Check delivery</button>':'';
+  form.innerHTML=`<h3>${esc(title)}</h3><p role="status">${esc(message)}</p>${facts}
    <button type="button" data-claim-review-return="${esc(claim.id)}">View claim activity</button>`;
   form.querySelector('[data-claimmd-attempt-check]')?.addEventListener('click',()=>void read());
  };

@@ -7,6 +7,9 @@
 // Codes are always shown with their meaning; raw JSON never reaches staff except
 // inside a "technical details" disclosure.
 
+const timelineClaimProgress=typeof module!=='undefined'&&module.exports?
+ require('./visit-billing.js').visitBillingClaimProgress:(claim,detail)=>visitBillingClaimProgress(claim,detail);
+
 const timelineClaimMdStageLabels=Object.freeze({
  A0:'Received by the clearinghouse',A1:'Sent to the insurance company',A2:'Accepted by the insurance company',
  A3:'Rejected by the insurance company',A4:'Denied by the insurance company',A5:'Adjudicated by the insurance company',
@@ -179,20 +182,17 @@ function dayGap(from,to){
  const days=Math.round((b-a)/86400000);
  return Number.isFinite(days)&&days>=0?days:null;
 }
-// Claim.MD status letters: a claim is accepted by Claim.MD ("A") and then by the
-// payer; "R" is a rejection. senderid "CLMMD" means the clearinghouse, not the payer.
+// Translate an individual provider message. The current hold comes from the saved position.
 function timelineClaimMdStatusText(evidence={}){
- // The message-level status wins over the claim-level one: "W" means Claim.MD is holding the
- // claim for correction and nothing went to the insurer, even when the claim-level status is "A".
  const claimLevel=String(evidence.status||'').toUpperCase(),messageLevel=String(evidence.message?.status||'').toUpperCase();
  const level=messageLevel||claimLevel,isClaimMd=evidence.senderid==='CLMMD',text=String(evidence.message?.message||'');
  const who=isClaimMd?'Clearinghouse':(evidence.sender_name||'the insurance company');
  const base={accepted:false,rejected:false,problem:false,received:false,who,message:text};
  if(level==='R'||claimLevel==='R')return{...base,rejected:true};
- if(level==='W')return{...base,problem:true,who:'Clearinghouse',next:'Nothing has gone to the insurer. Correct the claim and send it again.'};
+ if(level==='W')return{...base,problem:true};
  if(level==='A'||claimLevel==='A'){
   if(isClaimMd)return{...base,received:true};
-  return{...base,accepted:true};
+  if(claimLevel==='A'&&evidence.senderid&&String(evidence.sender_icn||'').trim())return{...base,accepted:true};
  }
  return base;
 }
@@ -220,14 +220,15 @@ function buildClaimTimeline(input={}){
  const now=timestampOf(input.now)||new Date();
  const steps=[];
  const push=step=>{const when=timestampOf(step.at);steps.push({...step,at:when?when.toISOString():null,when});};
- const payerName=path(claim,'snapshot.account.coverage_snapshot.payer.content.name')||'the insurance company';
+ const progress=timelineClaimProgress(claim,{...input,tracking});
 
   push({key:'created',label:'Created',at:history.length?history[history.length-1].created_at:claim.created_at,detail:`Claim ${claim.control_number||''}`.trim(),source:'suncharts'});
 
  for(const submission of tracking.submissions||[]){
   if(!submission||!['prepared','delivered'].includes(submission.status))continue;
-  const delivered=submission.status==='delivered';
-  push({key:`submission-${submission.id||steps.length}`,label:delivered?'Sent to the clearinghouse':'Claim file prepared for the clearinghouse',at:submission.created_at,
+  const delivered=submission.status==='delivered',outside=delivered&&submission.delivery_job===null;
+  const recorded=outside&&history.find(item=>item?.evidence?.submission_id===submission.id&&item.evidence.network_transmitted_by_engine===false);
+  push({key:`submission-${submission.id||steps.length}`,label:outside?'Submission recorded externally':delivered?'Sent to the clearinghouse':'Claim file prepared for the clearinghouse',at:recorded?.evidence?.event_date||submission.delivery_job?.confirmed_at||submission.created_at,
    detail:delivered?`File ${submission.interchange_control||'number not reported'}${submission.partner_name?` · ${submission.partner_name}`:''}`:'The claim file exists but the clearinghouse has not confirmed receiving it.',
    rows:[timelineFieldRow('interchange_control',submission.interchange_control,'Claim file number'),timelineFieldRow('technical_status',timelineValueText(submission.technical_status),'Format check (999)',submission.technical_status),timelineFieldRow('payer_outcome',timelineValueText(submission.payer_outcome),'Payer response',submission.payer_outcome)].filter(Boolean),
    source:'suncharts'});
@@ -237,17 +238,16 @@ function buildClaimTimeline(input={}){
 
  for(const report of tracking.reports||[]){
   const evidence=report.evidence||{},status=timelineClaimMdStatusText(evidence);
-  const forwarded=!status.problem&&!status.rejected&&evidence.status==='A'&&evidence.senderid&&evidence.senderid!=='CLMMD';
+  const forwarded=!status.problem&&!status.rejected&&!status.accepted&&evidence.status==='A'&&evidence.senderid&&evidence.senderid!=='CLMMD';
   let label,detail;
   if(status.rejected)label=status.who==='Clearinghouse'?'Rejected by the clearinghouse':`Rejected by ${status.who}`;
   else if(forwarded)label='Forwarded to the insurance company';
-  else if(status.problem)label='The clearinghouse found a problem';
+  else if(status.problem)label=evidence.senderid==='CLMMD'?'Warning from Claim.MD':`Warning from ${status.who}`;
   else if(status.received)label='Received by the clearinghouse';
   else if(status.accepted)label=`Accepted by ${status.who}`;
   else label=`Update from ${status.who}`;
   detail=status.message||'';
-  if(status.problem)detail=`${detail}${detail?' ':''}${status.next}`;
-  if(forwarded&&evidence.sender_icn)detail=`${detail}${detail?' ':''}Payer claim number ${evidence.sender_icn}.`;
+  if(status.accepted)detail=`${detail}${detail?' ':''}Payer claim number ${evidence.sender_icn}.`;
   push({key:`report-${evidence.responseid||report.id}`,label,at:report.received_at,detail,
    rows:[timelineFieldRow('claimmd_id',evidence.claimmd_id,'Clearinghouse claim ID'),timelineFieldRow('fileid',evidence.fileid,'Clearinghouse file ID'),timelineFieldRow('senderid',evidence.senderid,'Sent by (code)'),timelineFieldRow('sender_name',evidence.sender_name,'Sent by'),timelineFieldRow('sender_icn',evidence.sender_icn,'Payer claim number'),timelineFieldRow('status',timelineValueText(evidence.status),'Status',evidence.status),timelineFieldRow('response_time',evidence.response_time,'Provider time'),timelineFieldRow('total_charge',evidence.total_charge,'Total charge reported by the provider'),timelineFieldRow('fdos',evidence.fdos,'Date of service reported by the provider')].filter(Boolean),
    raw:JSON.stringify(evidence,null,2),source:'claimmd'});
@@ -293,13 +293,8 @@ function buildClaimTimeline(input={}){
   const withoutTime=steps.filter(step=>!step.at);
   const ordered=[...withTime,...withoutTime];
   const postedStep=ordered.find(isPosted),billedStep=ordered.find(step=>String(step.key||'').startsWith('invoice-'));
- return {steps:ordered,current:claimCurrentLine(claim,{tracking,era,posted:!!postedStep,postedAt:postedStep?.at||null,billed:!!billedStep,billedAt:billedStep?.at||null,now,payerName}),
+ return {steps:ordered,title:progress.title,current:claimCurrentLine(claim,{...input,tracking,era,progress,posted:!!postedStep,postedAt:postedStep?.at||null,billed:!!billedStep,billedAt:billedStep?.at||null,now}),
   identifiers:{payerControlNumber:claim.payer_control_number||'',claimMdClaimId:claimMdClaimId(claimMdRecords,tracking,history),controlNumber:claim.control_number||''}};
-}
-function path(object,dotted){
- let node=object;
- for(const key of String(dotted).split('.')){if(node===null||node===undefined)return undefined;node=node[key];}
- return node;
 }
 function claimMdClaimId(claimMdRecords=[],tracking={},history=[]){
  const fromRecords=(claimMdRecords||[]).map(record=>record?.claimmd_id).find(Boolean);
@@ -312,30 +307,31 @@ function claimMdClaimId(claimMdRecords=[],tracking={},history=[]){
 }
 // One large plain sentence: where the claim stands and how long it has stood there.
 function claimCurrentLine(claim={},context={}){
- const now=context.now||new Date(),status=String(claim.status||'draft').toLowerCase();
- const since=at=>timestampOf(at);
- const waiting=from=>{const parsed=since(from),days=parsed?dayGap(parsed,now):null;return parsed?`since ${timelineDate(parsed)}${days===null?'':`, ${days} ${days===1?'day':'days'}`}`:'and we are still waiting';};
- if(status==='void')return 'This claim was canceled.';
- if(status==='draft')return 'This claim has not been sent yet.';
- if(status==='ready')return 'Ready to send to the clearinghouse.';
- if(status==='rejected'){
-  const rejected=[...(context.tracking?.reports||[])].reverse().find(report=>report?.evidence?.status==='R'||report?.evidence?.message?.status==='R');
-  const reason=rejected?.evidence?.message?.message||'';
-  return `Rejected${rejected?` ${waiting(rejected.received_at)}`:''}. ${reason||'No reason was reported.'}`.trim();
+ const now=context.now||new Date(),progress=context.progress||timelineClaimProgress(claim,context);
+ const since=from=>{const parsed=timestampOf(from),days=parsed?dayGap(parsed,now):null;return parsed?` since ${timelineDate(parsed)}${days===null?'':`, ${days} ${days===1?'day':'days'}`}`:'';};
+ const current=(at=progress.at)=>`${progress.title}${since(at)}.${progress.next?` ${progress.next}`:''}`;
+ if(progress.key==='void')return 'This claim was canceled.';
+ if(progress.key==='returned'){
+  const rejected=[...(context.tracking?.reports||[])].reverse().find(report=>timelineClaimMdStatusText(report?.evidence||{}).rejected);
+  const reason=rejected?.evidence?.message?.message;
+  return `${current(rejected?.received_at)}${reason?` ${reason}`:''}`;
  }
- if(context.era&&String(context.era.row?.status)==='22')return `The payer reversed the payment ${waiting(context.era.remittance?.payment_date)}. Check the account before billing the patient.`;
- if(context.billed)return `The patient was billed ${waiting(context.billedAt)}. Nothing further is expected from the insurance company.`;
- if(context.posted)return `Payment posted ${waiting(context.postedAt)}. The insurance company has paid this claim.`;
- if(status==='adjudicated')return `The insurance company finished processing this claim ${waiting(claim.updated_at)}. Check the payment and what the patient owes.`;
- if(status==='accepted'){
-  const accepted=[...(context.tracking?.reports||[])].reverse().find(report=>report?.evidence?.status==='A'&&report?.evidence?.senderid&&report?.evidence?.senderid!=='CLMMD');
-  return `Waiting on the insurance company ${waiting(accepted?.received_at||claim.updated_at)}. They have accepted the claim and we have not received a payment.`;
+ if(['posted','adjudicated','denied'].includes(progress.key)){
+  if(String(context.era?.row?.status)==='22')return `The payer reversed the payment${since(context.era.remittance?.payment_date)}. Check the account before billing the patient.`;
+  if(progress.key==='denied')return current(context.era?.remittance?.payment_date);
+  if(context.billed)return `The patient was billed${since(context.billedAt)}.`;
+  if(context.posted&&progress.key==='adjudicated'){
+   const title=Number(context.era?.row?.paid_cents)>0?'Payment posted':'Payer response posted';
+   return `${title}${since(context.postedAt)}. Review the posted response and current balance.`;
+  }
+  return current(context.postedAt||claim.updated_at);
  }
- if(status==='submitted'){
-  const sent=[...(context.tracking?.submissions||[])].reverse().find(item=>item?.status==='delivered');
-  return `Waiting on the insurance company ${waiting(sent?.created_at||claim.updated_at)}. The clearinghouse has the claim and we have not heard back.`;
+ if(progress.key==='accepted'){
+  const accepted=[...(context.tracking?.reports||[])].reverse().find(report=>timelineClaimMdStatusText(report?.evidence||{}).accepted);
+  return current(accepted?.received_at||claim.updated_at);
  }
- return `Current status: ${typeof displayStatus==='function'?displayStatus(status):status}.`;
+ if(['review','issues'].includes(progress.key))return claim.status==='ready'?'Ready to send to the clearinghouse.':'This claim has not been sent yet.';
+ return current();
 }
 // The whole card. The builder above decides what happened; this only renders it.
 function claimTimelineMarkup(timeline){
@@ -349,7 +345,15 @@ function claimTimelineMarkup(timeline){
   </li>`).join('');
  const ids=[timeline.identifiers.payerControlNumber?`<span class="claim-timeline-id"><code class="claim-control">${esc(timeline.identifiers.payerControlNumber)}</code><small>Payer claim number</small></span>`:'',
   timeline.identifiers.claimMdClaimId?`<span class="claim-timeline-id"><code class="claim-control">${esc(timeline.identifiers.claimMdClaimId)}</code><small>Clearinghouse claim ID</small></span>`:''].join('');
- return `<section class="claim-timeline" aria-label="What happened to this claim"><div class="section-head"><div><p class="eyebrow">WHAT HAPPENED</p><h3>${esc(timeline.current)}</h3>${ids?`<div class="claim-timeline-ids">${ids}</div>`:''}</div></div><ol class="claim-timeline-steps">${rows}</ol><p class="muted">Each step is in the words the insurer or the clearinghouse used. Nothing here changes the claim or the balance.</p></section>`;
+ return `<section class="claim-timeline" aria-label="What happened to this claim"><div class="section-head"><div><p class="eyebrow">WHAT HAPPENED</p><h3 data-claim-timeline-title="${esc(timeline.title)}">${esc(timeline.current)}</h3>${ids?`<div class="claim-timeline-ids">${ids}</div>`:''}</div></div><ol class="claim-timeline-steps">${rows}</ol><p class="muted">Each step is in the words the insurer or the clearinghouse used. Nothing here changes the claim or the balance.</p></section>`;
+}
+function updateClaimTimelineHeading(slot,claim,detail){
+ const heading=slot.querySelector?.('[data-claim-timeline-title]');
+ if(!heading)return;
+ const progress=timelineClaimProgress(claim,detail);
+ if(heading.dataset.claimTimelineTitle===progress.title)return;
+ heading.dataset.claimTimelineTitle=progress.title;
+ heading.textContent=claimCurrentLine(claim,{...detail,progress});
 }
 // Data the claim screen does not already hold, fetched through existing endpoints
 // and remembered for this page so opening a claim twice does not call twice.
@@ -475,7 +479,7 @@ async function prepareClaimTimeline(claim,detail={},history={},options={}){
   catch{extras.ca277Rows=[];}
  }
  const ca277Rows=extras.ca277Rows;
- const timeline=buildClaimTimeline({claim,tracking:detail.tracking||{},history:history.items||history,
+ const timeline=buildClaimTimeline({...detail,claim,history:history.items||history,
   claimMdRecords:extras.claimMdRecords,ca277Rows,
   era:extras.era?{remittance:extras.era.remittance,row:extras.era.row}:null,
   invoices:extras.invoices,now:options.now});

@@ -81,7 +81,7 @@ function claimWorkGroup(c){
  if(claimIsCrossover(c))return '';
  if(c.status==='rejected'||c.payer_denied===true||claimMdNeedsCorrection(c,c))return 'fix';
  const handoff=c.claim_handoff;
- if(handoff?.delivery_status==='unknown')return 'delivery';
+ if(typeof visitBillingClaimProgress==='function'?visitBillingClaimProgress(c).key==='delivery_unconfirmed':handoff?.delivery_status==='unknown')return 'delivery';
  if(['draft','ready'].includes(c.status)){
   if(handoff?.outcome==='blocked')return 'fix';
   if(['queued','waiting','delivered','recorded_externally'].includes(handoff?.outcome))return 'wait';
@@ -143,15 +143,16 @@ function claimWorklistAction(c,group){
  if(group==='payment')return {label:'Review payment',reason:'Insurer response needs review',remittance:c.worklist_remittance};
  if(group==='fix'&&claimMdNeedsCorrection(c,c)){
   const correction=c.claimmd_position?.correction,line=correction?.line;
+  const title=typeof visitBillingClaimProgress==='function'?visitBillingClaimProgress(c).title:'Held by Claim.MD';
   if(typeof line?.code==='string'&&/^[a-z0-9]{5}$/i.test(line.code)&&Number.isInteger(line.index)&&line.index>=0){
    const fix=/\bmodifier\b/i.test(correction.message||'')?'Fix modifier':'Fix';
-   return action(`${fix} ${line.code}`,`Held by Claim.MD · ${line.code}`,{kind:'correction',procedure:line.code,line:line.index});
+   return action(`${fix} ${line.code}`,`${title} · ${line.code}`,{kind:'correction',procedure:line.code,line:line.index});
   }
-  return action('Review clearinghouse hold','Held by Claim.MD');
+  return action('Review clearinghouse hold',title);
  }
  if(c.payer_denied===true)return action('Review denial',claimStatusLabel(c));
  if(c.status==='rejected')return action(typeof rejectedAcceptanceNeedsReference==='function'&&rejectedAcceptanceNeedsReference(c)?'Review payer reference':'Review return',claimStatusLabel(c));
- if(group==='delivery')return action('Check delivery','Delivery unconfirmed',{kind:'delivery'});
+ if(group==='delivery')return action('Check delivery',claimStatusLabel(c),{kind:'delivery'});
  if(group==='fix'&&c.worklist_issue){
   const issue=c.worklist_issue;
   if(issue.field==='subscriber_address'&&issue.part==='postal_code'){
@@ -416,8 +417,9 @@ document.addEventListener('click',e=>{const queue=e.target.closest?.('[data-bill
 function claimFinalStatus(claim,detail={}){return ['void','rejected'].includes(claim?.status)||detail?.tracking?.remittance_posted===true;}
 let claimViewContext=null;
 let claimDraftIdentity;
+let claimChartReturn=null;
 const claimDrafts=new Map();
-function clearClaimDrafts(){claimDrafts.clear();claimDraftIdentity=typeof me==='undefined'?undefined:me;}
+function clearClaimDrafts(){claimDrafts.clear();claimChartReturn=null;claimDraftIdentity=typeof me==='undefined'?undefined:me;}
 function claimDraftSession(){if(claimDraftIdentity!==(typeof me==='undefined'?undefined:me))clearClaimDrafts();}
 function claimDraftKey(account,record,parent,kind='packet'){return `${kind}:${account.patient_id}:${account.id}:${record?.id||'new'}:${parent?.id||''}`;}
 function captureClaimDraft(form=$('claim-editor-form')||$('claimmd-submit-form')||$('claim-quick-fix')){
@@ -711,7 +713,6 @@ async function saveClaimQuickFix(form,edits){
    else claimDrafts.delete(form.claimDraftKey);
   }
   if(form.claimSheet)await new Promise(resolve=>sheetClose(form.claimSheet,resolve));
-  if(edits)context.inlineSavedClaim=claim.id;
   await refreshClaimInContext(claim.id,context,{quiet:!!edits});
   if(focused&&claimInlineFormCurrent(form,context)){
    const next=context.drawerHost?.querySelector('#claim-quick-fix');
@@ -946,7 +947,11 @@ const claimPlainWords={draft:'Not sent yet',ready:'Not sent yet',submitted:'Sent
 // A claim the clearinghouse holds for correction is worked on, not waited on; a claim it has only
 // acknowledged has not reached the payer at all, and saying "the insurer has it" would be untrue.
 const claimMdCorrectionWord='Needs correcting';
-function claimMdNeedsCorrection(claim,detail={}){return ['submitted','accepted'].includes(claim?.status)&&detail?.claimmd_position?.needs_correction===true;}
+function claimMdNeedsCorrection(claim,detail={}){
+ if(!claim)return false;
+ if(typeof visitBillingClaimProgress==='function')return visitBillingClaimProgress(claim,detail).key==='held';
+ return ['submitted','accepted'].includes(claim.status)&&(detail?.claimmd_position||claim.claimmd_position)?.needs_correction===true;
+}
 function claimMdOnlyAcknowledged(claim,detail={}){
  if(detail?.claimmd_position?.acknowledged===true)return true;
  if(detail?.claimmd_position?.acknowledged===false)return false;
@@ -1009,6 +1014,7 @@ function claimPrimaryActionMarkup(claim,detail={},options={}){
  const canWrite=billingWrite(),connection=typeof claimMdConnectionState==='undefined'?undefined:claimMdConnectionState;
  const blockers=options.issues||claimQuickFixIssues(claim,detail,false);
  const secondaryPlan=claim.snapshot?.account?.coverage_snapshot?.coverage?.content?.priority;
+ const progress=typeof visitBillingClaimProgress==='function'?visitBillingClaimProgress(claim,detail):null;
  let words='',button='',holdResponse='';
  // A claim file the clearinghouse has already received is out the door whatever the claim row still
  // says, so the next step cannot be to send it again. A file merely prepared is not proof it went.
@@ -1018,15 +1024,17 @@ function claimPrimaryActionMarkup(claim,detail={},options={}){
   words=recovery?'Canceled before sending. Resubmitting opens a new draft from the current posted charges for review.':'This claim was canceled. View its history for prior activity.';
   if(recovery)button=claimCanceledRecoveryButton(claim,recovery,true);
  }
- else if(claimMdNeedsCorrection(claim,detail)){
-  words='Claim.MD is holding this claim for correction.';
-  const message=detail.claimmd_position.correction?.message;
+ else if(progress?progress.key==='held':claimMdNeedsCorrection(claim,detail)){
+  words=progress?.next||'Claim.MD is holding this claim for correction.';
+  const correction=(detail.claimmd_position||claim.claimmd_position)?.correction;
+  const message=correction?.message;
   if(typeof message==='string'&&message.trim())holdResponse=`<div class="mapping-notice"><b>Claim.MD response</b><p>${esc(message)}</p></div>`;
-  const line=detail.claimmd_position.correction?.line;
+  const line=correction?.line;
   button=claimViewContext?.drawer&&canWrite&&line?.code&&Number.isInteger(line.index)?
    `<button type="button" class="primary" data-worklist-held-fix="${esc(line.index)}" data-procedure="${esc(line.code)}">Fix ${esc(line.code)}</button>`:
    '<button type="button" class="primary" data-claimmd-review-response>Review status and responses</button>';
  }
+ else if(progress&&['received','recorded_externally','waiting','accepted','adjudicated','posted','denied','review_payment','prepared','queued','delivery_blocked','delivery_unconfirmed'].includes(progress.key))words=progress.next;
  else if(['submitted','accepted','adjudicated'].includes(claim.status))words=claimHasRecordedSubmission(detail)?'This claim has been sent. The answer shows on this page while the claim is open.':claimHasPreparedSubmission(detail)?'A claim file is prepared but not confirmed as received. Open it to check its delivery before preparing another.':'This claim has been sent. Nothing to do until the insurer answers.';
  // The plain-words box at the top already carries the button that opens the claim with the problem
  // field focused. Repeating it here would put two primary buttons on one screen for one action.
@@ -1242,34 +1250,83 @@ function claimFixFocus(plan,warning=''){
   form.querySelector?.('#claim-editor-heading')?.focus?.({preventScroll:true});
 }
 
-// the insurance in the chart is opened there — with the claim's own number kept, so the way back is
-// one click — rather than pretended away on this form.
+function claimLinkedVisit(claim){
+ if(!claim)return null;
+ return claim.visit_id||claim.snapshot?.account?.content?.visit_id||
+  claimRows.find(item=>item.id===claim.id&&item.patient_id===claim.patient_id&&item.account_id===claim.account_id)?.visit_id||null;
+}
+function claimFixOrigin(claim,{surface='worklist',intent}={}){
+ if(!claim?.id||!claim.patient_id||!claim.account_id)return null;
+ return {identity:me,id:claim.id,patient:claim.patient_id,account:claim.account_id,
+  visit:claimLinkedVisit(claim),surface,intent};
+}
+function claimReturnButton(origin){
+ const button=document.createElement('button');button.type='button';button.textContent='← Return to claim';
+ button.dataset.returnToClaim=origin.id;
+ button.addEventListener('click',()=>run(()=>returnToClaim(origin,button)));
+ return button;
+}
+function claimChartReturnButton(){
+ const target=claimChartReturn;
+ if(!target||target.origin.identity!==me||selected!==target.origin.patient||chartSection!==target.section||
+    (activeVisit?.id||null)!==target.origin.visit)return null;
+ return claimReturnButton(target.origin);
+}
+function claimReturnBanner(host,origin){
+ if(!host||!origin||origin.identity!==me)return;
+ const actions=document.createElement('div');actions.className='actions';actions.append(claimReturnButton(origin));
+ host.prepend(actions);
+}
+async function returnToClaim(origin,button){
+ if(origin.identity!==me||!button.isConnected)return;
+ if($('insurance-editor')?.querySelector('form')&&chartSection==='insurance'&&!$('clinical-workspace')?.hidden)
+  throw new Error('Save or close the insurance form before returning to the claim.');
+ if(origin.surface==='visit'&&origin.visit){
+  if($('clinical-workspace')?.hidden||selected!==origin.patient||activeVisit?.id!==origin.visit){
+   await selectPatient(origin.patient,origin.visit,()=>origin.identity===me,{section:'visits',step:'charges',tabSelection:true});
+   if(origin.identity!==me||selected!==origin.patient||activeVisit?.id!==origin.visit)return;
+  }
+  setEncounterSection('charges');
+  const account=workspace.billing?.accounts?.find(row=>row.id===origin.account&&row.content.visit_id===origin.visit);
+  if(account){
+   await loadEncounterRevenueStatus(account,true,{prepare:false});
+   if(origin.identity!==me||selected!==origin.patient||activeVisit?.id!==origin.visit)return;
+   if(await visitOpenCurrentEncounterClaim(origin.id,origin.account,origin.intent)){
+    if(claimChartReturn?.origin===origin){claimChartReturn=null;$('record-context')?.replaceChildren();}
+    return;
+   }
+  }
+ }
+ const context=await showClaimsWorkspace();
+ if(!context||!claimContextCurrent(context)||origin.identity!==me)return;
+ await openWorklistClaim(origin.id,origin.intent);
+ if(claimChartReturn?.origin===origin)claimChartReturn=null;
+}
+async function closeClaimFixDrawer(dialog){
+ if(!dialog?.open)return true;
+ return new Promise(resolve=>{if(!sheetClose(dialog,()=>resolve(true)))resolve(false);});
+}
+async function openClaimFixChart(origin,section,step='visit'){
+ if(!origin||origin.identity!==me)return false;
+ if(typeof chartAreaEnabled==='function'&&!chartAreaEnabled(section))throw new Error('This chart area is unavailable.');
+ const resource=['insurance','billing'].includes(section)?'billing':'clinical';
+ if(typeof workspaceResourceAllowed==='function'&&!workspaceResourceAllowed(resource))throw new Error('Your role does not have access to this chart area.');
+ await selectPatient(origin.patient,origin.visit,()=>origin.identity===me,{section,step,tabSelection:true});
+ if(origin.identity!==me||selected!==origin.patient)return false;
+ if((activeVisit?.id||null)!==origin.visit)throw new Error('The encounter linked to this claim could not be opened.');
+ claimChartReturn={origin,section};
+ if(section==='visits')setEncounterSection(step);
+ else showChartSection(section);
+ return true;
+}
+
 async function claimFixInsurance(claim,plan,warning=''){
   const lines=[plan?.resend?.words,plan?.notice,warning].filter(Boolean);
+  const context=claimContextSnapshot(),origin=claimFixOrigin(claim,{surface:context.kind==='encounter'?'visit':'worklist'});
+  if(!origin||!await closeClaimFixDrawer(context.drawer)||!await openClaimFixChart(origin,'insurance'))return;
   if(lines.length)notice(lines.join(' '));
-  const patient=claim?.patient_id;
-  if(!patient||typeof showChartSection!=='function')return;
-  if(selected!==patient&&typeof selectPatient==='function'){
-    const claimId=claim.id,identity=typeof me==='undefined'?undefined:me;
-    await selectPatient(patient,true,()=>me===identity&&claimCurrent?.id===claimId);
-    if((typeof me==='undefined'?undefined:me)!==identity||claimCurrent?.id!==claimId)return;
-  }
-  showChartSection('insurance');
   const box=document.querySelector?.('#coverage-form [name="member_id"]')||document.querySelector?.('#coverage-form [name="subscriber_name"]');
   box?.focus?.({preventScroll:true});
-  if(typeof claim?.id!=='undefined')notice(`When the insurance is saved, open claim ${String(claim.control_number||'').trim()||'this claim'} again and use Fix and resend.`);
-}
-// "Open patient" and "Open insurance" from the claim page: the chart section that holds the record,
-// opened for the patient on this claim. A claim page is reached from the claims list, where no
-// patient is selected yet, so the chart is loaded first when it has to be.
-async function openClaimPatientRecord(patientId,section){
- if(!patientId)return;
- const context=claimContextSnapshot(),identity=typeof me==='undefined'?undefined:me;
- if((selected!==patientId||$('clinical-workspace')?.hidden)&&typeof selectPatient==='function'){
-  await selectPatient(patientId,true,()=>(typeof me==='undefined'?undefined:me)===identity&&claimContextCurrent(context));
-  if((typeof me==='undefined'?undefined:me)!==identity||!claimContextCurrent(context))return;
- }
- if(typeof showChartSection==='function')showChartSection(section==='profile'?'profile':'insurance');
 }
 async function reviewExistingClaimSubmission(id){
  const context=claimContextSnapshot(),claim=claimCurrent,identity=me,patient=selected,visit=typeof activeVisit==='undefined'?null:activeVisit?.id;
@@ -1281,6 +1338,11 @@ async function reviewExistingClaimSubmission(id){
 function updateClaimStatusSurfaces(claim,context=claimContextSnapshot(),detail={}){
  if(!claimContextCurrent(context)||claim.id!==claimCurrent?.id)return;
  requireClaimContext(context,claim);const host=claimWorkspaceHost(context);if(!host)return;
+ const timeline=host.querySelector?.('[data-claim-timeline]');
+ if(timeline&&typeof updateClaimTimelineHeading==='function'){
+  timeline.claimStatusDetail={...detail,claim};
+  updateClaimTimelineHeading(timeline,claim,detail);
+ }
  // The claim page as it stands, with the next step and the status word replaced where they sit. The
  // panels inside More details keep whatever the person has opened and typed into.
  const sections=[['data-claim-primary',claimPrimaryActionMarkup(claim,detail,{connectionNotice:claimConnectionNotice(claim,detail),secondaryEvidence:secondaryEvidenceMarkup(claim),inDrawer:!!context.drawer})],['data-claim-current-status',`<span class="status-badge claim-status-word" data-claim-current-status>${esc(claimPlainStatus(claim,detail))}</span>`],['data-claim-current-version',`<small class="claim-control" data-claim-current-version>${esc(claim.control_number)} · v${claim.version}</small>`]];
@@ -1364,8 +1426,10 @@ async function insertClaimStatusTimeline(context,claim,detail,history){
  try{const built=await build(claim,detail,history,{syncClearinghouse:claim.status!=='void'&&!context.savedActivityOnly});if(built)html=built;}catch{}
  // Another claim may have opened while the provider was answering; never write a
  // stale timeline into the container of the claim now on screen.
- if(claim!==claimCurrent||(typeof me!=='undefined'&&me!==identity)||!slot?.isConnected)return;
+ if(!claim?.id||claim.id!==claimCurrent?.id||(typeof me!=='undefined'&&me!==identity)||!slot?.isConnected)return;
  slot.innerHTML=html;
+ const latest=slot.claimStatusDetail;
+ if(latest?.claim?.id===claim.id&&typeof updateClaimTimelineHeading==='function')updateClaimTimelineHeading(slot,latest.claim,latest);
 }
 // The insurer's or clearinghouse's own wording for a claim that came back, newest answer first.
 function claimResponseWords(detail={}){
@@ -1434,7 +1498,7 @@ function claimScreenMarkup(claim,detail,history){
  ${claim.status==='void'&&charges?`<details class="amendment" data-inline><summary>Original claim charges</summary>${charges}</details>`:charges}
  ${withdraw}
  ${claimMoreDetailsMarkup(claim,detail,history,sections)}
- ${inVisit||readOnly?'':`<div class="actions"><button type="button" data-claim-account="${esc(claim.account_id)}" data-patient="${esc(claim.patient_id)}">Open encounter</button>${editClaim}</div>`}
+ ${inVisit||readOnly?'':`<div class="actions"><button type="button" data-claim-account="${esc(claim.account_id)}" data-patient="${esc(claim.patient_id)}">${claimLinkedVisit(claim)?'Open encounter':'Open patient billing'}</button>${editClaim}</div>`}
  <div id="claim-editor"></div></section>`;
 }
 async function showClaim(id,{historyOnly=false,loadActivity=true,quiet=false}={}){
@@ -1543,8 +1607,8 @@ async function openWorklistHeldFix(context,line){
  if(!context.drawer||line.index!==savedLine?.index||line.code!==savedLine?.code||typeof mountVisitSignedHeldEditor!=='function')return;
  const claimId=context.claim,host=context.drawerHost;
  if(!context.heldEditor)context.heldEditor=mountVisitSignedHeldEditor(context.drawer,host,{
-  claimId,current:()=>claimContextCurrent(context)&&context.claim===claimId,
-  ctx:{canWrite:billingWrite(),claimsAllowed:true},visitId:detail?.claim?.snapshot?.account?.content?.visit_id,
+  claimId,accountId:detail?.claim?.account_id,current:()=>claimContextCurrent(context)&&context.claim===claimId,
+  ctx:{canWrite:billingWrite(),claimsAllowed:true},visitId:claimLinkedVisit(detail?.claim),
   patientId:detail?.claim?.patient_id,panels:[host.querySelector('.billing-account-detail')]
  });
  await context.heldEditor.open(line);
@@ -1802,11 +1866,31 @@ document.addEventListener('click',e=>{const chip=e.target.closest?.('#claims-too
  if(b.dataset.mapClaim){const m=await api(`/api/v1/patients/${selected}/history/${b.dataset.mapClaim}/claim-mapping`);if(m.native_id){await showClaimsWorkspace();await showClaim(m.native_id);return;}const candidates=workspace.billing.accounts.filter(a=>a.status==='posted'&&a.coverage_snapshot),patient=selected;await showClaimsWorkspace();claimSource=m;claimPane(`<h2>Create a claim from an imported record</h2>${sourceNotice(m)}<p>Choose the posted charges this claim belongs to.</p>${candidates.map(a=>`<button type="button" data-source-claim-account="${a.id}" data-patient="${patient}">${esc(a.content.service_date)} · ${money(a.total_cents)} · ${a.id.slice(0,8)}</button>`).join('')||'<p>No posted charges with insurance for this patient. Post the charges in the patient chart first.</p>'}`);window.claimSourceAccounts=candidates;return;}
  if(b.dataset.sourceClaimAccount){claimEditor({...window.claimSourceAccounts.find(a=>a.id===b.dataset.sourceClaimAccount),patient_id:b.dataset.patient},null,claimSource);return;}
  if(b.hasAttribute('data-era-next')){await showMoreMonitorRemittances();return;}
- if(b.dataset.claimAccount){const context=claimContextSnapshot();requireClaimContext(context,claimCurrent);if(context.kind!=='encounter'&&claimCurrent&&await openClaimOnVisit(claimCurrent.id,claimCurrent.status==='void'?{kind:'encounter'}:undefined))return;billingSelected=b.dataset.claimAccount;if(context.kind==='encounter'){captureClaimDraft();$('encounter-claims').replaceChildren();$('encounter-claims').hidden=true;claimViewContext=null;if(typeof openVisitChargesDetail==='function')openVisitChargesDetail(b.dataset.claimAccount);else showBillingAccount(b.dataset.claimAccount,false,true);return;}await showClinical();await selectPatient(b.dataset.patient);showBillingAccount(b.dataset.claimAccount);return;}
+ if(b.dataset.claimAccount){
+  const context=claimContextSnapshot(),claim=claimCurrent;requireClaimContext(context,claim);
+  if(!claim||claim.account_id!==b.dataset.claimAccount)return;
+  if(context.kind==='encounter'){
+   billingSelected=claim.account_id;captureClaimDraft();$('encounter-claims').replaceChildren();$('encounter-claims').hidden=true;claimViewContext=null;
+   if(typeof openVisitChargesDetail==='function')openVisitChargesDetail(claim.account_id);
+   else showBillingAccount(claim.account_id,false,true);
+   return;
+  }
+  const origin=claimFixOrigin(claim);
+  if(!origin||!await closeClaimFixDrawer(context.drawer)||!await openClaimFixChart(origin,origin.visit?'visits':'billing'))return;
+  if(!origin.visit)showBillingAccount(origin.account);
+  return;
+ }
  if(b.dataset.claimReviewReturn){captureClaimDraft();await showClaim(b.dataset.claimReviewReturn);return;}
  if(b.dataset.claimExistingSubmission){await reviewExistingClaimSubmission(b.dataset.claimExistingSubmission);return;}
  if(b.dataset.claimRelease){await releaseClaimToSend(b.dataset.claimRelease);return;}
- if(b.dataset.claimOpen){const intent=claimWorklistIntent(b.dataset);if(intent?.kind==='resubmit'&&claimViewContext?.kind!=='encounter'&&await openClaimOnVisit(b.dataset.claimOpen,intent))return;if(claimViewContext?.kind==='worklist'&&(b.closest('[data-claim-worklist]')||claimViewContext.drawer))await openWorklistClaim(b.dataset.claimOpen,intent,b);else await showClaim(b.dataset.claimOpen,{historyOnly:intent?.kind==='history'});return;}if(b.hasAttribute('data-edit-claim')){claimEditor(claimCurrent.snapshot.account,claimCurrent);return;}
+ if(b.dataset.claimOpen){
+  const intent=claimWorklistIntent(b.dataset),context=claimContextSnapshot();
+  if(intent?.kind==='resubmit'&&context.kind!=='encounter'&&await openClaimOnVisit(b.dataset.claimOpen,intent))return;
+  if(context.kind==='worklist'&&(context.drawer||b.closest('[data-claim-worklist]')))await openWorklistClaim(b.dataset.claimOpen,intent,b);
+  else await showClaim(b.dataset.claimOpen,{historyOnly:intent?.kind==='history'});
+  return;
+ }
+ if(b.hasAttribute('data-edit-claim')){claimEditor(claimCurrent.snapshot.account,claimCurrent);return;}
   if(b.hasAttribute('data-claim-fix-resend')){
    const id=b.dataset.claimFixClaim||claimCurrent?.id||'';
    if(b.hasAttribute('data-claim-local-blue'))await beginLocalBlueClaimFix(id);
@@ -1955,21 +2039,24 @@ async function openCoverageWorklistAccount(accountId){
 async function openClaimOnVisit(claimId,intent){
  const context=claimContextSnapshot(),identity=context.identity;
  const request={kind:'visit-claim',id:claimId};context.detailRequest=request;
- const detail=await api(`${claimsBase}/${encodeURIComponent(claimId)}`),claim=detail.claim,visitId=claim?.snapshot?.account?.content?.visit_id;
+ const detail=await api(`${claimsBase}/${encodeURIComponent(claimId)}`),claim=detail.claim,visitId=claimLinkedVisit(claim);
  if(!claimContextCurrent(context)||context.detailRequest!==request)return true;
  if(claim?.id!==claimId)throw new Error('The claim response does not match the selected claim.');
  const resubmit=intent?.kind==='resubmit',recovery=resubmit?claimCanceledRecovery(claim,detail.canceled_claim_recovery):null;
  if(resubmit&&(!recovery||recovery.version!==intent.version||recovery.account_version!==intent.accountVersion||
   recovery.encounter_id!==visitId))throw new Error('The claim or posted charges changed. Refresh the worklist and review the current claim.');
- if(!visitId||typeof selectPatient!=='function'||typeof showClinical!=='function')return false;
- captureClaimDraft();await showClinical();if(me!==identity)return true;
- await selectPatient(claim.patient_id,visitId);if(me!==identity||selected!==claim.patient_id||activeVisit?.id!==visitId)return true;
+ if(!visitId||typeof selectPatient!=='function')return false;
+ captureClaimDraft();
+ const current=()=>me===identity&&context.detailRequest===request&&claimContextCurrent(context);
+ await selectPatient(claim.patient_id,visitId,current,{section:'visits',step:'visit',tabSelection:true});
+ if(!current()||selected!==claim.patient_id)return true;
+ if(activeVisit?.id!==visitId)throw new Error('The encounter linked to this claim could not be opened.');
  if(recovery){await visitResubmitFromWorklist(recovery);return true;}
  setEncounterSection('charges');
- if(intent?.kind==='encounter')return true;
+ if(intent?.kind==='encounter'){setEncounterSection('visit');return true;}
  if(typeof visitOpenCurrentEncounterClaim==='function'&&$('visit-page-host')){
   if(await visitOpenCurrentEncounterClaim(claim.id,claim.account_id,intent))return true;
-  if(await showClaimsWorkspace())await showClaim(claim.id);
+  if(await showClaimsWorkspace())await openWorklistClaim(claim.id,intent);
  }else{
   await showEncounterClaim(claim.id,claim.account_id);
   $('encounter-claims')?.scrollIntoView({block:'start'});
@@ -1989,9 +2076,10 @@ function sheetOpen(title,node,{className='',label=false}={}){
  dialog.showModal();return dialog;
 }
 function sheetClose(dialog,after){
- if(!dialog||dialog.dataset.closing||dialog.canCloseSheet?.()===false)return;dialog.dataset.closing='1';dialog.classList.add('closing');
+ if(!dialog||dialog.dataset.closing||dialog.canCloseSheet?.()===false)return false;dialog.dataset.closing='1';dialog.classList.add('closing');
  const done=()=>{dialog.close();after?.();dialog.remove();};
  if(matchMedia('(prefers-reduced-motion: reduce)').matches)done();else setTimeout(done,180);
+ return true;
 }
 // Extra detail on an encounter (history, how this works, claim boxes, status checks) opens over the
 // page in a sheet instead of unfolding in place, so the page under it never moves and staff keep
@@ -2105,7 +2193,7 @@ function openClaimQuickFix({focus=true}={}){
     if(!form.isConnected||!claimInlineFormCurrent(form,context))return Promise.resolve(false);
     const edits=changes();
     if(!Object.keys(edits).length)return Promise.resolve(true);
-    status.textContent='Saving…';retry.hidden=true;
+    status.textContent='Saving draft…';retry.hidden=true;
     work=saveClaimQuickFix(form,edits).then(()=>true).catch(error=>{
      if(form.isConnected){status.textContent=error.message||'The change could not be saved.';retry.hidden=false;}
      return false;
@@ -2116,13 +2204,13 @@ function openClaimQuickFix({focus=true}={}){
     if(event.isComposing||work)return;
     captureClaimDraft(form);clearTimeout(timer);retry.hidden=true;
     if(form.claimDraftStale){status.textContent='Review the restored changes before saving.';return;}
-    if(Object.keys(changes()).length)timer=setTimeout(()=>void form.claimInlineSave(),650);
-    else status.textContent=claimDrafts.has(form.claimDraftKey)?'Finish the field to save it.':'';
+    if(Object.keys(changes()).length){status.textContent='Saving draft…';timer=setTimeout(()=>void form.claimInlineSave(),650);}
+    else status.textContent=claimDrafts.has(form.claimDraftKey)?'Complete the field to save the draft.':'Draft saved';
    };
    form.addEventListener('input',edited);
    form.addEventListener('change',edited);
    restoreClaimDraft(form,claimCurrent.snapshot.account,claimCurrent,null,'quick-fix');
-   status.textContent=context.inlineSavedClaim===form.dataset.claim?'Saved':'';
+   status.textContent=claimDrafts.has(form.claimDraftKey)?'Review the restored draft changes.':'Draft saved';
    form.addEventListener('click',event=>{
     const action=event.target.closest('[data-rebase-claim-draft],[data-discard-claim-draft]');
     if(!action)return;
@@ -2154,8 +2242,8 @@ document.addEventListener('click',event=>{
    const quick=record.closest('[data-claim-missing]')?.querySelector('#claim-quick-fix');
    if(quick?.claimInlineNeedsSave?.()&&!await quick.claimInlineSave())return;
    if(!claimContextCurrent(context)||claimCurrent?.id!==claim?.id)return;
-   if(context.drawer)await new Promise(resolve=>sheetClose(context.drawer,resolve));
-   await openClaimPatientRecord(claim.patient_id,record.hasAttribute('data-claim-insurance')?'insurance':'profile');
+   const origin=claimFixOrigin(claim,{surface:context.kind==='encounter'?'visit':'worklist'});
+   if(await closeClaimFixDrawer(context.drawer))await openClaimFixChart(origin,record.hasAttribute('data-claim-insurance')?'insurance':'profile');
   });return;
  }
  const enrollment=event.target.closest?.('[data-claim-review-enrollment]');
@@ -2166,8 +2254,11 @@ document.addEventListener('click',event=>{
    requireClaimContext(context,claim);
    const approval=claimSubmitterApproval(claim,claimDetailCache(claim)||{});
    if(!approval)return;
-   if(context.drawer)await new Promise(resolve=>sheetClose(context.drawer,resolve));
-   await showEdiWorkspace(undefined,()=>me===identity,()=>showClaimMdEnrollmentEditor(approval));
+   const origin=claimFixOrigin(claim,{surface:context.kind==='encounter'?'visit':'worklist'});
+   if(await closeClaimFixDrawer(context.drawer))await showEdiWorkspace(undefined,()=>me===identity,()=>{
+    showClaimMdEnrollmentEditor(approval);
+    claimReturnBanner($('claimmd-operation-editor'),origin);
+   },origin);
   });return;
  }
  const confirm=event.target.closest?.('[data-confirm-self-policyholder]');

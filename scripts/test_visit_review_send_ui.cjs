@@ -177,7 +177,8 @@ const reset=()=>{vmAccount();sent.length=0;ctx.failed=null;ctx.noticed=null;ctx.
  assert.doesNotMatch(rendered,/data-signed-claim-fix="billing_npi"/,'staff choose the billing organization before editing its NPI');
  const oneGroup={...ambiguous,practice_directory:{...multiDirectory,billing_organizations:[organizations[0]]}};
  const oneGroupRendered=ctx.visitSignedClaimDetailBody(oneGroup,{canWrite:true,claimsAllowed:true},false);
- assert.match(oneGroupRendered,/data-signed-claim-fix="billing_npi"[\s\S]*Retry saving/,'a specific missing NPI is editable in the review sheet');
+ assert.match(oneGroupRendered,/data-signed-claim-fix="billing_npi"/,'a specific missing NPI is editable in the review sheet');
+ assert.match(oneGroupRendered,/data-signed-claim-save-retry hidden>Retry saving/);
  const missingSharedAddress={...claim,snapshot:{...claim.snapshot,account:{...claim.snapshot.account,
   coverage_snapshot:{...claim.snapshot.account.coverage_snapshot,coverage:{content:{relationship:'self'}}}}},
   preflight_issues:[],submission_issues:[
@@ -399,4 +400,92 @@ const reset=()=>{vmAccount();sent.length=0;ctx.failed=null;ctx.noticed=null;ctx.
  assert.equal(stepChanges,0);delete node('visit-page-host').dataset.encounterSteps;
  console.log('PASS mounted send updates Claim on the continuous encounter without scrolling');
  console.log('PASS review panel: plain checks split into must-fix and worth-a-look, CMS-1500 view and money summary, the chain in order with a failure stopping at its step, signature required before sending, must fixes closing the send, and one card button per live visit');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+
+// Drive the mounted review with controllable saves. Staff can keep typing while a write or
+// the follow-up check is in flight. The form must never redraw over either edit.
+(async()=>{
+ const {JSDOM}=require('jsdom');
+ const dom=new JSDOM('<main id="visit-page-host"></main>',{runScripts:'outside-only'}),w=dom.window;
+ const visitAccount=accountOf();
+ let record=claimOf({content:{...filled(),place_of_service:''},snapshot:{account:visitAccount,patient:{given_name:'Synthetic',family_name:'Patient'}}});
+ const writes=[],timers=new Map();
+ let nextTimer=0,releaseWrite,releaseRead,holdRead=false,rejectSave=false;
+ const path='/api/v1/billing/claims/claim';
+ const write=(content,version)=>{
+  assert.equal(version,record.version);
+  writes.push(structuredClone(content));
+  if(rejectSave){rejectSave=false;throw new Error('Synthetic save failed.');}
+  record={...record,version:record.version+1,content};
+  return record;
+ };
+ Object.assign(w,{esc,money:ctx.money,me:{role:'owner'},selected:'patient',
+  activeVisit:{id:'visit',status:'signed',version:3},workspace:{patient:record.snapshot.patient},
+  encounterRevenueState:{data:{summary:visitSummary({state:'fix_claim',claim:record})}},
+  $:id=>w.document.getElementById(id),encounterChargeAccount:()=>visitAccount,
+  billingCan:()=>true,visitBillingStateContext:()=>({canWrite:true,canCreate:true,claimsAllowed:true}),
+  claimHasRecordedSubmission:()=>false,claimHasPreparedSubmission:()=>false,
+  sheetOpen:(title,node)=>{
+   const review=w.document.createElement('dialog');review.setAttribute('aria-label',title);review.open=true;review.append(node);w.document.body.append(review);return review;
+  },
+  setTimeout:fn=>{timers.set(++nextTimer,fn);return nextTimer;},clearTimeout:id=>timers.delete(id),
+  api:async(url,method='GET',body,version)=>{
+   if(url==='/api/v1/billing/claimmd/status')return {connected:true};
+   assert.equal(url,path,'autosaving a draft must not call release or delivery endpoints');
+   if(method==='PUT'){
+    if(!writes.length)await new Promise(resolve=>{releaseWrite=resolve;});
+    return write(body.content,version);
+   }
+   assert.equal(method,'GET');
+   const response={claim:record,preflight_issues:record.content.place_of_service?[]:['Place of service is required'],submission_issues:[],submission_defaults:{}};
+   if(holdRead){holdRead=false;await new Promise(resolve=>{releaseRead=resolve;});}
+   return response;
+  },
+  chargePriorAuthorizationSave:async(id,value,matches,expected)=>{
+   assert.equal(id,record.id);assert.equal(matches(record),true);
+   assert.equal(expected,record.content.encounter?.prior_authorization_number||'');
+   holdRead=!(record.content.encounter?.prior_authorization_number);
+   return write({...record.content,encounter:{prior_authorization_number:value.trim()}},record.version);
+  }
+ });
+ for(const script of ['visit-billing','visit-review'])vm.runInContext(fs.readFileSync(`web/${script}.js`,'utf8'),dom.getInternalVMContext());
+ const review=w.visitOpenSignedClaimDetails();
+ const q=selector=>review.querySelector(selector);
+ const pos=()=>q('[data-signed-claim-fix="place_of_service"] input');
+ const authorization=()=>q('[data-signed-claim-auth]');
+ const status=()=>q('[data-signed-claim-save-status]')?.textContent;
+ const retry=()=>q('[data-signed-claim-save-retry]');
+ const input=(field,value)=>{field.value=value;field.dispatchEvent(new w.Event('input',{bubbles:true}));};
+ const save=()=>{const tasks=[...timers.values()];timers.clear();tasks.forEach(fn=>fn());};
+ const waitFor=async(predicate,label)=>{
+  for(let i=0;i<24;i++){if(predicate())return;await new Promise(resolve=>setImmediate(resolve));}
+  assert.fail(label);
+ };
+ try{
+  await waitFor(pos,'claim blockers loaded');
+  assert.ok(q('.signed-claim-blockers').compareDocumentPosition(q('.signed-claim-stage'))&w.Node.DOCUMENT_POSITION_FOLLOWING);
+  assert.equal(q('[data-signed-claim-all-fields]').open,false);
+  assert.equal(q('[data-signed-claim-send]'),null);
+  assert.equal(status(),'Draft saved');
+  input(pos(),'11');assert.equal(status(),'Saving draft…');save();
+  await waitFor(()=>releaseWrite,'wait for the first draft write');
+  input(authorization(),'SYN-AUTH');releaseWrite();
+  await waitFor(()=>releaseRead,'authorization entered during the first write is saved before rechecking');
+  input(pos(),'22');releaseRead();
+  await waitFor(()=>status()==='Draft saved'&&q('[data-signed-claim-send]'),'the edit made during the refresh is saved before the existing review is drawn again');
+  assert.deepEqual(writes.map(row=>[row.place_of_service,row.encounter?.prior_authorization_number]),[['11',undefined],['11','SYN-AUTH'],['22','SYN-AUTH']]);
+  assert.equal(review.querySelectorAll('button.primary').length,1);
+  assert.equal(q('[data-encounter-claim-form]').closest('details').open,false);
+  assert.equal(q('[data-signed-claim-activity]').open,false);
+  rejectSave=true;input(authorization(),'SYN-RETRY');save();
+  await waitFor(()=>status()==='Could not save draft.','failed save is visible');
+  assert.equal(authorization().value,'SYN-RETRY');assert.equal(retry().hidden,false);
+  retry().click();
+  await waitFor(()=>status()==='Draft saved'&&record.content.encounter.prior_authorization_number==='SYN-RETRY','retry saves the retained draft field');
+  assert.equal(retry().hidden,true);
+  const mutations=writes.length;
+  q('[data-signed-claim-send]').click();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(writes.length,mutations,'a synthetic click cannot submit the claim');
+  console.log('PASS mounted claim review preserves concurrent edits, offers retry, and keeps one explicit send action');
+ }finally{dom.window.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

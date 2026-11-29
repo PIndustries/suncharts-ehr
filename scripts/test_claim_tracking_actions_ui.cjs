@@ -4,7 +4,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
 // Staff display helpers load before every feature script, exactly as index.html loads them.
 {const createContext=vm.createContext;vm.createContext=(...args)=>{const context=createContext(...args);vm.runInContext(require('fs').readFileSync('web/display-format.js','utf8'),context);return context;};}
 
-function fixture(){
+function fixture({sharedStatus=false}={}){
  const handlers={},timers=new Map(),calls=[],notices=[];let sequence=0,response;
  const nodes={draft:{value:'Unsaved claim details',disabled:false}};
  // The claim page as drawn: one piece of markup holding the next step, the status word and the
@@ -36,6 +36,7 @@ function fixture(){
  const claim={id:'claim',patient_id:'patient',account_id:'account',version:1,status:'ready',control_number:'SYN-CLAIM',snapshot:{account:{coverage_snapshot:{}}}};
  const encounterShowsStub=part=>['visit','intake','documentation','charges','checkout'].includes(context.encounterSection)?['charges','note','intake','checkout'].includes(part):false;
  const context=vm.createContext({encounterShowsStub,console,Map,WeakMap,JSON,Date,Error,Array,Object,Boolean,Number,String,RegExp,Math,isNaN,parseInt,parseFloat,WeakSet,document:{addEventListener:(name,fn)=>(handlers[name]??=[]).push(fn),querySelectorAll:()=>[]},$:id=>id==='encounter-claims-detail'?host:null,me:{role:'clinician'},selected:'patient',activeVisit:{id:'visit'},chartSection:'visits',encounterSection:'charges',encounterShows:part=>encounterShowsStub(part),workspace:{billing:{accounts:[{id:'account',content:{visit_id:'visit'}}]}},esc:v=>String(v??'').replaceAll('<','&lt;').replaceAll('>','&gt;'),human:String,date:String,billingWrite:()=>true,notice:message=>notices.push(message),run:fn=>context.pending=fn(),api:async path=>{calls.push(path);return typeof response==='function'?response(path):response;},setTimeout:fn=>{const id=++sequence;timers.set(id,fn);return id;},clearTimeout:id=>timers.delete(id)});
+ if(sharedStatus)for(const script of ['visit-billing.js','claim-timeline.js'])vm.runInContext(fs.readFileSync('web/'+script,'utf8'),context);
  vm.runInContext(fs.readFileSync('web/claims.js','utf8'),context);vm.runInContext(fs.readFileSync('web/claimmd-native.js','utf8'),context);context.fixtureClaim=claim;
  vm.runInContext("claimCurrent=fixtureClaim;claimViewContext={kind:'encounter',identity:me,patient:selected,visit:'visit',account:'account',host:$('encounter-claims-detail')};claimMdConnectionState={connected:true,active:{id:'setting'}}",context);
  return {context,nodes,host,claim,handlers,timers,calls,notices,setResponse:value=>response=value,
@@ -61,6 +62,22 @@ function fixture(){
   assert.match(f.host.innerHTML,/SYN-CLAIM · v2/);
   assert.match(f.host.innerHTML,/Unsaved claim details<\/textarea>/);
   assert.equal(f.nodes.draft,draft);assert.equal(draft.value,'Unsaved claim details');
+ }
+ {
+  const f=fixture({sharedStatus:true}),claim={...f.claim,status:'submitted',version:2};
+  const heading={dataset:{claimTimelineTitle:'Waiting on insurer'},textContent:'Waiting on insurer. Waiting for the payer’s decision.'};
+  const query=f.host.querySelector.bind(f.host);
+  f.host.querySelector=selector=>selector==='[data-claim-timeline]'?{querySelector:()=>heading}:query(selector);
+  const held={claim,claimmd_position:{needs_correction:true,correction:{message:'Procedure 11111 requires a modifier.'}},tracking:{submissions:[{status:'delivered'}]}};
+  f.setResponse(held);f.context.startClaimMdTracking(claim.id);
+  const screen=await f.poll();
+  assert.match(screen,/data-claim-current-status>Held by Claim\.MD/);
+  assert.match(screen,/Now: Held by Claim\.MD<\/b> · Review the Claim\.MD response\./);
+  assert.equal(heading.textContent,'Held by Claim.MD. Review the Claim.MD response.');
+  assert.equal(f.context.claimStatusLabel({...claim,claimmd_position:held.claimmd_position}),'Held by Claim.MD');
+  f.setResponse({...held,claim:{...claim,status:'accepted',version:3},claimmd_position:{needs_correction:false}});
+  assert.match(await f.poll(),/data-claim-current-status>Accepted by the payer/);
+  assert.match(heading.textContent,/^Accepted by the payer\./);
  }
  // The current hold and its message come from the clearinghouse projection. Reports still
  // show earlier provider warnings and third-party advisories under their own sender names.

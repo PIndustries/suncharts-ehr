@@ -30,7 +30,7 @@ function practiceAdminFrame(active,host=$('tools')){
  const nodes=Array.from(host.childNodes);host.innerHTML=practiceAdminFrameMarkup(active,'');
  host.querySelector('.frame-admin-content').append(...nodes);
 }
-async function showPracticeAdmin(requestedTab=null,fresh=false){
+async function showPracticeAdmin(requestedTab=null,fresh=false,origin=$('practice-admin-panel')?.claimFixOrigin){
  if(me?.role!=='owner')throw new Error('Practice owner access is required.');
  if(typeof captureVisitDrafts==='function')captureVisitDrafts();
  const generation=++practiceAdminGeneration;
@@ -47,6 +47,7 @@ async function showPracticeAdmin(requestedTab=null,fresh=false){
  practiceAdminState={...Object.fromEntries(practiceAdminKinds.map(([k],i)=>[k,values[i]])),billingOrganizations,clearinghouse,payers,payments,invitations,tab:requestedTab||practiceAdminState?.tab||'details'};
  showTool('Practice administration');
  $('tools').innerHTML='<section id="practice-admin-panel" class="panel"></section>';$('tools').hidden=false;
+ if(origin?.identity===me)$('practice-admin-panel').claimFixOrigin=origin;
  renderPracticeAdmin();
 }
 // Billing partner setup is a Practice administration destination, like Code lists.
@@ -165,6 +166,7 @@ function renderPracticeAdmin(){
  const cells=row=>kind==='staff'?`<td><strong>${esc(row.display_name||row.email)}</strong><small>${esc(row.email)}${row.id===me.user_id?' · Your account':''}</small></td><td>${esc(practiceAdminRoles.find(([key])=>key===row.role)?.[1]||row.role)}</td>${practiceStaffInvited()?`<td data-staff-signin="${esc(row.id)}">${practiceStaffSignInCell(row)}</td>`:`<td>${row.disabled?'Disabled':'Enabled'}</td>`}`:kind==='providers'?`<td><strong>${esc(row.display_name)}</strong><small>${esc(row.npi?'NPI '+row.npi:'NPI not recorded')}${row.taxonomy?' · Taxonomy '+esc(row.taxonomy):''}</small></td><td>${esc(staffLabel(row.id))}<small>${esc(row.specialty||'Specialty not recorded')}</small></td><td>${row.active?'Active':'Inactive'}</td>`:kind==='facilities'?`<td><strong>${esc(row.name)}</strong></td><td>${esc(row.address||'Address not recorded')}<small>${esc(row.phone||'Phone not recorded')}</small></td><td>${row.active?'Active':'Inactive'}</td>`:`<td><strong>${esc(row.name)}</strong></td><td>${esc(facilityLabel(row.facility_id))}</td><td>${row.active?'Active':'Inactive'}</td>`;
  target.innerHTML=`<section><div class="section-head"><h3>${esc(practiceAdminKinds.find(([k])=>k===kind)[1])}</h3><button type="button" class="primary" data-admin-new>Add ${esc({staff:'staff account',providers:'provider',facilities:'facility',rooms:'room'}[kind])}</button></div>${kind==='staff'?(practiceStaffInvited()?'<p class="muted">Staff sign in with their email — no password. We email each new person a link that signs them in. Changing a role or turning off access signs that person out. At least one enabled owner must remain.</p>':'<p class="muted">Changing a role, turning access on or off, or setting a new password signs that person out. At least one enabled owner must remain.</p>'):kind==='providers'?'<p class="muted">A provider profile belongs to a clinician or owner whose account is turned on. The NPI is checked for a valid format only, not that the provider is enrolled or licensed.</p>':'<p class="muted">Changing a location here does not change appointments already booked there. Turn off a facility’s rooms before turning off the facility.</p>'}<label>Search this list<input type="search" data-admin-filter placeholder="Search names, roles or locations" autocomplete="off"></label>${s[kind].has_more?'<p class="notice">Only the first 1,000 are shown here.</p>':''}<div class="practice-table-wrap"><table class="practice-table"><caption class="sr-only">${esc(practiceAdminKinds.find(([k])=>k===kind)[1])}</caption><thead><tr>${headers[kind].map(t=>`<th scope="col">${t}</th>`).join('')}<th scope="col">Actions</th></tr></thead><tbody>${items.map(row=>`<tr data-admin-row><td hidden>${esc(JSON.stringify(row))}</td>${cells(row)}<td><button type="button" data-admin-edit="${esc(row.id)}">Edit</button> <button type="button" data-admin-history="${esc(row.id)}">History</button>${kind==='staff'&&practiceStaffInvited()?`<span data-staff-action="${esc(row.id)}">${practiceStaffAction(row)}</span>`:''}</td></tr>`).join('')||'<tr><td colspan="4">No records yet. Add the first record to get started.</td></tr>'}</tbody></table></div><p data-admin-filter-empty hidden>No matching records in the loaded directory.</p><div id="practice-admin-editor"></div><div id="practice-admin-history"></div></section>`;
  target.innerHTML=practiceAdminFrameMarkup(kind,target.innerHTML);
+ if(target.claimFixOrigin?.identity===me)claimReturnBanner(target.querySelector('.frame-admin-content'),target.claimFixOrigin);
  practiceStaffWatch();
 }
 function editPracticeAdmin(id){

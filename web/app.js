@@ -1351,7 +1351,13 @@ function applyChartSection(){
   nav.dataset.currentChartItem=activeChartItem;
  }
  const record=$('patient-record-navigation');if(record){record.classList.toggle('active',!primary.includes(chartSection));if(primary.includes(chartSection))record.open=false;}
- const context=$('record-context');if(context){context.hidden=!hasVisit||inEncounter||!!nav?.hasAttribute('data-encounter-navigation');context.innerHTML='<button type="button" data-chart-section="visits">← Return to the selected encounter</button>';}
+ const context=$('record-context');
+ if(context){
+  const back=typeof claimChartReturnButton==='function'?claimChartReturnButton():null;
+  context.hidden=!back&&(!hasVisit||inEncounter||!!nav?.hasAttribute('data-encounter-navigation'));
+  if(back)context.replaceChildren(back);
+  else context.innerHTML='<button type="button" data-chart-section="visits">← Return to the selected encounter</button>';
+ }
  if(typeof refreshChartNavigationMarkers==='function')refreshChartNavigationMarkers();
  syncPatientNextAction();
  if(chartSection==='billing'&&typeof renderPatientBillingChart==='function')void renderPatientBillingChart();

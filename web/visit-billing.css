@@ -831,6 +831,9 @@ dialog.encounter-codes-dialog[open]{display:flex;flex-direction:column}
 .signed-claim-next{margin:10px 0 0}
 .signed-claim-stage>button{margin-top:12px}
 .signed-claim-ready-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.signed-claim-heading,.signed-claim-draft-save{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.signed-claim-heading{justify-content:space-between}
+.signed-claim-draft-save p{margin:0}
 .signed-claim-reviewed-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr));gap:8px 16px;margin:12px 0}
 .signed-claim-reviewed-facts dt{font-size:var(--fs-sm);color:var(--muted)}
 .signed-claim-reviewed-facts dd{margin:0}
