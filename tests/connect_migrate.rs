@@ -6558,6 +6558,248 @@ async fn claimmd_payments(db: &PgPool, a: &Actor) -> i64 {
 }
 
 #[tokio::test]
+async fn claimmd_ambiguous_receipt_uses_exact_saved_evidence_or_staff_verification() {
+    for (kind, provider_id, check_saved_first) in
+        [("claim", "902000001", true), ("file", "000123456", false)]
+    {
+        let (r, db, a, _) = setup().await;
+        let (claim, partner, submission) = automated_fixture(&r, &a).await;
+        let mut matching = claimmd_status_claim(
+            &claim["control_number"],
+            2,
+            "A",
+            "SYNPAYER",
+            "PAYER-VERIFIED",
+        );
+        matching["fileid"] = json!("123456");
+        let mut mismatch =
+            claimmd_status_claim(&json!("WRONG-CONTROL"), 1, "A", "SYNPAYER", "PAYER-OTHER");
+        mismatch["fileid"] = json!("123457");
+        mismatch["claimmd_id"] = json!("902000002");
+        let (config, server, _) = claimmd_feed(
+            &a,
+            &partner,
+            ClaimMdFeed {
+                receipt: json!({"claim":[{"pcn":"UNKNOWN-UPLOAD","bill_npi":"1234567893"}]}),
+                pages: [("0".into(), claimmd_page(vec![mismatch, matching]))].into(),
+                empty: json!({}),
+            },
+        )
+        .await;
+        let ledger = claimmd_ledger(&db, &a, &claim).await;
+        let job = queue_provider(&r, &a, &submission).await;
+        let job_id = job["id"].as_str().unwrap();
+        let job_path = format!("/api/v1/billing/delivery/jobs/{job_id}");
+        let check_path = format!("{job_path}/claimmd-receipt/check");
+        let action_path = format!("{job_path}/actions");
+        assert!(suncharts_engine::delivery::process_one(&db, &config)
+            .await
+            .unwrap());
+        let (_, unknown) = schedule_call(&r, &a, "GET", &job_path, Value::Null, None).await;
+        assert_eq!(unknown["adapter"], "claim_md");
+        assert_eq!(unknown["job"]["status"], "unknown");
+        assert_eq!(unknown["job"]["attempts"], 1);
+        let version = unknown["job"]["version"].as_i64();
+        let input = json!({"claimmd_receipt_kind":kind,"reference":provider_id});
+        let decision = |id, verified| json!({"action":"confirmed_received","claimmd_receipt_kind":kind,"reference":id,"staff_verified_receipt":verified,"reason":"Synthetic receipt reconciliation"});
+        if check_saved_first {
+            let mut replacement = config.clone();
+            replacement.routes[0].key = "replacement-account".into();
+            assert!(suncharts_engine::retrieval::poll_one(&db, &replacement)
+                .await
+                .unwrap());
+            let (status, result) =
+                schedule_call(&r, &a, "POST", &check_path, input.clone(), None).await;
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(result["outcome"], "not_found");
+            let pause = |paused| {
+                sqlx::query("UPDATE edi_connections SET paused=$2 WHERE tenant_id=$1 AND route_key='provider-test'")
+                .bind(a.tenant_id).bind(paused).execute(&db)
+            };
+            pause(true).await.unwrap();
+            let (status, result) =
+                schedule_call(&r, &a, "POST", &check_path, input.clone(), None).await;
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(result["outcome"], "needs_review");
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &action_path,
+                decision(provider_id, true),
+                version,
+            )
+            .await;
+            assert_eq!(status, 409, "{result}");
+            pause(false).await.unwrap();
+            assert!(suncharts_engine::retrieval::poll_one(&db, &config)
+                .await
+                .unwrap());
+            let wrong_id = "000902000002";
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &check_path,
+                json!({"claimmd_receipt_kind":kind,"reference":wrong_id}),
+                None,
+            )
+            .await;
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(result["outcome"], "needs_review");
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &action_path,
+                decision(wrong_id, true),
+                version,
+            )
+            .await;
+            assert_eq!(status, 409, "{result}");
+            pause(true).await.unwrap();
+        } else {
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &action_path,
+                decision(provider_id, false),
+                version,
+            )
+            .await;
+            assert_eq!(status, 409, "{result}");
+        }
+        let (status, result) =
+            schedule_call(&r, &a, "POST", &check_path, input.clone(), None).await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(
+            result["outcome"],
+            if check_saved_first {
+                "matched"
+            } else {
+                "not_found"
+            }
+        );
+        let mut other = a.clone();
+        other.tenant_id = Uuid::new_v4();
+        let (status, result) = schedule_call(&r, &other, "POST", &check_path, input, None).await;
+        assert_eq!(status, 404, "{result}");
+        let (_, still_unknown) = schedule_call(&r, &a, "GET", &job_path, Value::Null, None).await;
+        assert_eq!(
+            still_unknown["job"], unknown["job"],
+            "Checking evidence leaves the job untouched"
+        );
+        let (status, confirmed) = schedule_call(
+            &r,
+            &a,
+            "POST",
+            &action_path,
+            decision(provider_id, !check_saved_first),
+            version,
+        )
+        .await;
+        assert_eq!(status, 200, "{confirmed}");
+        assert_eq!(confirmed["id"], job["id"]);
+        assert_eq!(confirmed["submission_id"], submission["id"]);
+        assert_eq!(confirmed["status"], "delivered");
+        assert_eq!(confirmed["attempts"], 1);
+        assert_eq!(
+            confirmed["receipt_reference"],
+            format!("claimmd-{kind}:{provider_id}")
+        );
+        if !check_saved_first {
+            // The first job now owns the file ID. A second claim on the same
+            // route must not use it, even before the feed supplies any report.
+            let (_, _, _, second) = claim_fixture_with_payer(
+                &r,
+                &a,
+                true,
+                1,
+                claim["snapshot"]["account"]["coverage_snapshot"]["payer"].clone(),
+                claim_content(),
+            )
+            .await;
+            let second_path = format!("/api/v1/billing/claims/{}", second["id"].as_str().unwrap());
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &format!("{second_path}/actions"),
+                json!({"action":"ready","reason":"Review another synthetic claim"}),
+                Some(1),
+            )
+            .await;
+            assert_eq!(status, 200, "{result}");
+            let (status, second_file) = schedule_call(&r, &a, "POST", &format!("{second_path}/837p"),
+                json!({"request_id":Uuid::new_v4(),"partner_id":partner["id"],"partner_version":1,"details":edi_details(),"reason":"Review another synthetic file"}), Some(2)).await;
+            assert_eq!(status, 200, "{second_file}");
+            let second_job = queue_provider(&r, &a, &second_file).await;
+            assert!(suncharts_engine::delivery::process_one(&db, &config)
+                .await
+                .unwrap());
+            let second_job_path = format!(
+                "/api/v1/billing/delivery/jobs/{}",
+                second_job["id"].as_str().unwrap()
+            );
+            let (_, second_unknown) =
+                schedule_call(&r, &a, "GET", &second_job_path, Value::Null, None).await;
+            assert_eq!(second_unknown["job"]["status"], "unknown");
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &format!("{second_job_path}/claimmd-receipt/check"),
+                json!({"claimmd_receipt_kind":kind,"reference":format!("000{provider_id}")}),
+                None,
+            )
+            .await;
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(result["outcome"], "needs_review");
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &format!("{second_job_path}/actions"),
+                decision(provider_id, true),
+                second_unknown["job"]["version"].as_i64(),
+            )
+            .await;
+            assert_eq!(status, 409, "{result}");
+            assert_eq!(
+                claimmd_outcome(&r, &a, &claim).await["claim_status"],
+                "submitted"
+            );
+            assert!(suncharts_engine::retrieval::poll_one(&db, &config)
+                .await
+                .unwrap());
+            assert_eq!(
+                claimmd_outcome(&r, &a, &second).await["claim_status"],
+                "ready"
+            );
+        }
+        let outcome = claimmd_outcome(&r, &a, &claim).await;
+        assert_eq!(outcome["claim_status"], "accepted");
+        assert_eq!(outcome["payer_control_number"], "PAYER-VERIFIED");
+        assert_eq!(claimmd_ledger(&db, &a, &claim).await, ledger);
+        assert!(!suncharts_engine::delivery::process_one(&db, &config)
+            .await
+            .unwrap());
+        let (status, result) = schedule_call(
+            &r,
+            &a,
+            "POST",
+            &action_path,
+            decision(provider_id, true),
+            version,
+        )
+        .await;
+        assert_eq!(status, 409, "{result}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn claimmd_clearinghouse_acknowledgement_leaves_the_claim_submitted() {
     let (r, db, a, _) = setup().await;
     let (c, p, out, receipt) = delivered_claimmd_claim(&r, &a).await;
@@ -11336,6 +11578,17 @@ async fn check_with_claimmd_now_stores_new_messages_once_applies_them_and_keeps_
         .unwrap();
     let before = cursor(db.clone(), a.tenant_id).await;
     let claim_id: Uuid = c["id"].as_str().unwrap().parse().unwrap();
+
+    let mut replacement = config.clone();
+    replacement.routes[0].credential_env = Some("ENGINE_CLEARINGHOUSE_TOKEN_REPLACEMENT".into());
+    let blocked =
+        suncharts_engine::retrieval::check_claimmd_status(&db, &a, claim_id, &replacement)
+            .await
+            .unwrap_err();
+    assert!(blocked
+        .to_string()
+        .contains("original Claim.MD connection changed"));
+    assert_eq!(forms.lock().unwrap().len(), 0);
 
     let first = suncharts_engine::retrieval::check_claimmd_status(&db, &a, claim_id, &config)
         .await

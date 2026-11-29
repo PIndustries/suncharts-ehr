@@ -27,6 +27,11 @@ If a claim already has an outstanding delivery, open **View existing delivery**
 from the claim file. SunCharts withholds new copies of that file while the job is
 open. If newer payer evidence changes whether a corrected claim can be sent,
 review the earlier claim before exporting its corrected file.
+For an unconfirmed Claim.MD delivery, use **Check delivery** on the claim row.
+Enter the file or claim ID from Claim.MD. SunCharts checks saved responses for
+that attempt, and records a matching receipt on the original delivery. If a
+response has not arrived, record receipt only after verifying the same claim
+in Claim.MD. A missing saved response leaves the delivery unconfirmed.
 
 Workers using the same key in one EHR database share a usage counter. Set
 `CLAIMMD_API_REQUESTS_PER_MINUTE` to the same value on every worker in that

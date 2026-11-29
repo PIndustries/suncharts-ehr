@@ -96,9 +96,11 @@ pub(crate) async fn sources(
           AND w.reason = $3
           AND s.status = 'delivered' AND s.technical_status = 'needs_review'
           AND s.payer_outcome = 'pending' AND j.status = 'delivered'
-          AND j.receipt_reference IN (
-            'claimmd-claim:' || (r.parse_summary->>'claimmd_id'),
-            'claimmd-file:' || (r.parse_summary->>'fileid')
+          AND (
+            (split_part(j.receipt_reference,':',1) = 'claimmd-claim'
+              AND ltrim(split_part(j.receipt_reference,':',2),'0') = ltrim(r.parse_summary->>'claimmd_id','0'))
+            OR (split_part(j.receipt_reference,':',1) = 'claimmd-file'
+              AND ltrim(split_part(j.receipt_reference,':',2),'0') = ltrim(r.parse_summary->>'fileid','0'))
           )
           AND r.status = 'retrieved' AND r.native_kind = 'submission'
           AND r.format = 'claimmd_status' AND r.metadata->>'source' = 'claimmd_response_api'

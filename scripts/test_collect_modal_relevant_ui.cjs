@@ -252,16 +252,107 @@ function fixture({due=6500,draft=false,available=true,operations=[]}={}){
   const dialog=await settled.open();
   assert.match(dialog.textContent,/No patient amount due/);
   assert.equal(dialog.querySelector('[data-collect-method]'),null);
-  assert.equal(settled.calls.length,0);
+  assert.deepEqual(settled.calls,[['/api/v1/patients/patient/appointments/appt/copay-checkouts']]);
  }finally{settled.close();}
 
- const pending=fixture({operations:[{id:'open',patient_id:'patient',appointment_id:'appt',status:'open',amount_cents:6500}]});
+ // A newly loaded chart recovers the server's attempt without any browser-side request state.
+ const operation={id:'open',patient_id:'patient',appointment_id:'appt',status:'needs_review',channel:'saved_card',amount_cents:6500};
+ const pending=fixture({operations:[operation]});
  try{
+  const base='/api/v1/patients/patient/appointments/appt/copay-checkouts',details=[];
+  const list=pending.ctx.api;
+  pending.ctx.api=async(...args)=>{
+   if(args[0]!==`${base}/${operation.id}`)return list(...args);
+   details.push(args);
+   if(details.length===1)throw new Error('Connection interrupted');
+   return {operation:{...operation,status:'paid',receipt_id:'confirmed'}};
+  };
+  pending.ctx.loadEncounterRevenueStatus=async(_account,force,options)=>{
+   assert.equal(force,true);assert.equal(options.prepare,false);
+   if(details.length===3)vm.runInContext('encounterRevenueState.data.summary.receipts=[{id:"confirmed"}];encounterRevenueState.data.summary.patient.owes_now_cents=0;',pending.ctx);
+  };
   const dialog=await pending.open();
+  assert.equal(dialog.querySelector('h3').textContent,'Review card payment');
   assert.match(dialog.querySelector('[data-collect-availability]').textContent,/Check the payment in progress/);
   assert.ok(Array.from(dialog.querySelectorAll('[data-collect-method]')).every(button=>button.disabled));
   assert.equal(dialog.querySelector('form'),null);
+  const check=dialog.querySelector('[data-encounter-tender-reconcile=card]');
+  assert.equal(check.textContent,'Check original payment');
+  assert.deepEqual([...dialog.querySelectorAll('button.primary')],[check]);
+  assert.equal(dialog.querySelector('[data-refresh-hosted-copay]'),null,'no competing check on the same attempt');
+  check.click();await pending.ctx.pending;
+  assert.match(dialog.querySelector('[data-collect-availability]').textContent,/original payment could not be checked/);
+  assert.ok(Array.from(dialog.querySelectorAll('[data-collect-method]')).every(button=>button.disabled));
+  check.click();await pending.ctx.pending;
+  assert.ok(Array.from(dialog.querySelectorAll('[data-collect-method]')).every(button=>button.disabled),'a paid status without a receipt in the encounter must not reopen collection');
+  check.click();await pending.ctx.pending;
+  assert.deepEqual(details,Array.from({length:3},()=>[`${base}/${operation.id}`]),'only exact status reads were made');
+  assert.equal(pending.calls.some(([,method])=>method==='POST'),false,'checking never starts a new operation');
+  assert.match(dialog.querySelector('[data-collect-availability]').textContent,/No patient amount due/);
+  assert.equal(dialog.querySelector('[data-encounter-tender-reconcile=card]'),null);
+  assert.equal(dialog.querySelector('form'),null);
  }finally{pending.close();}
+
+ for(const [due,cancelRequested] of [[0,false],[6500,false],[6500,true]]){
+  const openLink=fixture({due,operations:[{...operation,status:'open',channel:'hosted',checkout_url:'https://checkout.stripe.com/c/pay/open',cancel_requested:cancelRequested}]});
+  try{
+   const dialog=await openLink.open();
+   assert.equal(dialog.querySelector('h3').textContent,'Review card payment');
+   assert.equal(dialog.querySelector('[data-encounter-tender-reconcile=card]').textContent,'Check original payment');
+   assert.equal(dialog.querySelector('a.button')?.href,due>0&&!cancelRequested?'https://checkout.stripe.com/c/pay/open':undefined);
+   if(cancelRequested)assert.match(dialog.textContent,/Cancelling/);
+   assert.equal(dialog.querySelector('form'),null);
+  }finally{openLink.close();}
+ }
+
+ const reopenCheck=fixture({operations:[operation]});
+ try{
+  let resolve;
+  const read=reopenCheck.ctx.api,detail=new Promise(done=>{resolve=done;});
+  reopenCheck.ctx.api=(...args)=>args[0].endsWith('/copay-checkouts/open')?detail:read(...args);
+  const first=await reopenCheck.open();
+  first.querySelector('[data-encounter-tender-reconcile=card]').click();await wait();
+  first.close();first.remove();
+  const next=await reopenCheck.open(),check=next.querySelector('[data-encounter-tender-reconcile=card]');
+  assert.ok(check.disabled);
+  resolve({operation});await reopenCheck.ctx.pending;
+  assert.equal(check.disabled,false,'completing the old check re-enables the action in the reopened dialog');
+ }finally{reopenCheck.close();}
+
+ for(const [initialDue,needsReview] of [[6500,true],[0,false]]){
+  const changed=fixture({due:initialDue,operations:[operation]});
+  try{
+   const read=changed.ctx.api;
+   changed.ctx.api=(...args)=>args[0].endsWith('/copay-checkouts/open')?{operation:{...operation,status:'paid',receipt_id:'checked'}}:read(...args);
+   changed.ctx.loadEncounterRevenueStatus=async()=>{
+    vm.runInContext(`encounterRevenueState.data.summary.receipts=[{id:"checked",needs_review:${needsReview}}];encounterRevenueState.data.summary.patient.owes_now_cents=2500;`,changed.ctx);
+   };
+   const dialog=await changed.open();
+   dialog.querySelector('[data-encounter-tender-reconcile=card]').click();await changed.ctx.pending;
+   assert.match(dialog.querySelector('[data-collect-availability]').textContent,needsReview?/Review the payment history before collecting/:/Close and reopen the payment window to review the updated balance/);
+   assert.ok(Array.from(dialog.querySelectorAll('[data-collect-method]')).every(button=>button.disabled));
+   assert.equal(dialog.querySelector('form'),null);
+  }finally{changed.close();}
+ }
+
+ const split=fixture();
+ try{
+  const dialog=await split.open();
+  dialog.querySelector('[data-collect-encounter=past]').click();
+  const read=split.ctx.api;
+  split.ctx.api=(...args)=>{
+   if(args[0].endsWith('/copay-checkouts/open'))return {operation:{...operation,status:'paid',receipt_id:'split'}};
+   if(args[0].endsWith('/billing/encounters'))return {items:[{appointment_id:'past',owes_now_cents:0}]};
+   return read(...args);
+  };
+  split.ctx.loadEncounterRevenueStatus=async()=>{
+   vm.runInContext('encounterRevenueState.data.summary.receipts=[{id:"split"}];encounterRevenueState.data.summary.patient.owes_now_cents=0;',split.ctx);
+  };
+  split.ctx.acceptHostedCopayOperation(split.ctx.hostedCopayStateFor('appt'),operation);
+  dialog.querySelector('[data-encounter-tender-reconcile=card]').click();await split.ctx.pending;
+  assert.match(dialog.querySelector('[data-collect-availability]').textContent,/No patient amount due/);
+  assert.equal(dialog.querySelector('form'),null,'the selected past balance was also paid');
+ }finally{split.close();}
 
  const insurance=fixture({draft:true,due:2500});
  try{

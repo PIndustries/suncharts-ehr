@@ -1015,6 +1015,8 @@ function claimPrimaryActionMarkup(claim,detail={},options={}){
  const blockers=options.issues||claimQuickFixIssues(claim,detail,false);
  const secondaryPlan=claim.snapshot?.account?.coverage_snapshot?.coverage?.content?.priority;
  const progress=typeof visitBillingClaimProgress==='function'?visitBillingClaimProgress(claim,detail):null;
+ const attempt=progress?.key==='delivery_unconfirmed'&&typeof claimMdDeliveryAttempt==='function'?claimMdDeliveryAttempt(detail,detail.claim_handoff||claim.claim_handoff):null;
+ const receiptRecovery=typeof claimMdReceiptRecoveryAvailable==='function'&&claimMdReceiptRecoveryAvailable(attempt);
  let words='',button='',holdResponse='';
  // A claim file the clearinghouse has already received is out the door whatever the claim row still
  // says, so the next step cannot be to send it again. A file merely prepared is not proof it went.
@@ -1033,6 +1035,10 @@ function claimPrimaryActionMarkup(claim,detail={},options={}){
   button=claimViewContext?.drawer&&canWrite&&line?.code&&Number.isInteger(line.index)?
    `<button type="button" class="primary" data-worklist-held-fix="${esc(line.index)}" data-procedure="${esc(line.code)}">Fix ${esc(line.code)}</button>`:
    '<button type="button" class="primary" data-claimmd-review-response>Review status and responses</button>';
+ }
+ else if(receiptRecovery){
+  words='Check the receipt for the existing delivery.';
+  button='<button type="button" class="primary" data-claim-delivery-open>Check delivery</button>';
  }
  else if(progress&&['received','recorded_externally','waiting','accepted','adjudicated','posted','denied','review_payment','prepared','queued','delivery_blocked','delivery_unconfirmed'].includes(progress.key))words=progress.next;
  else if(['submitted','accepted','adjudicated'].includes(claim.status))words=claimHasRecordedSubmission(detail)?'This claim has been sent. The answer shows on this page while the claim is open.':claimHasPreparedSubmission(detail)?'A claim file is prepared but not confirmed as received. Open it to check its delivery before preparing another.':'This claim has been sent. Nothing to do until the insurer answers.';
@@ -1063,10 +1069,28 @@ function claimPrimaryActionMarkup(claim,detail={},options={}){
  const correction=canWrite&&!claimIsCrossover(claim)&&claim.status==='adjudicated'&&claim.payer_control_number?'<button type="button" data-replacement-claim>Correct or void this claim</button>':'';
  const download=!claimIsCrossover(claim)&&!['draft','void'].includes(claim.status)?`${claimPacketDownload(claim)}`:'';
  const existing=(detail?.tracking?.submissions||[]).filter(item=>['prepared','delivered'].includes(item.status)&&item.id).at(-1);
- const openFile=existing&&claim.status!=='void'?`<button type="button" data-claim-existing-submission="${esc(existing.id)}">Open the claim file already prepared</button>`:'';
+ const openFile=existing&&claim.status!=='void'&&!receiptRecovery?`<button type="button" data-claim-existing-submission="${esc(existing.id)}">Open the claim file already prepared</button>`:'';
  const extras=[secondary,correction,openFile].filter(Boolean).join('');
  const form=options.inDrawer?`<details class="claim-primary-form"><summary>Claim form and files</summary><div>${cms}${download?`<p>${download}</p>`:''}</div></details>`:`<div class="claim-primary-side">${cms}</div>${download?`<p class="claim-primary-download">${download}</p>`:''}`;
- return `<section class="claim-primary${options.inDrawer?' claim-primary-drawer':''}" data-claim-primary aria-label="Next step"><div class="claim-primary-action"><p>${esc(words)}</p>${holdResponse}${button?`<div class="claim-primary-buttons">${button}</div>`:''}${options.connectionNotice||''}</div>${form}${extras?`<div class="claim-primary-extra">${extras}</div>`:''}${claim.parent_id?`<p class="claim-primary-parent"><button type="button" data-claim-open="${claim.parent_id}">Open the claim this one corrects</button></p>`:''}${options.secondaryEvidence||''}</section>`;
+ return `<section class="claim-primary${options.inDrawer?' claim-primary-drawer':''}" data-claim-primary aria-label="Next step"><div class="claim-primary-action"><p>${esc(words)}</p>${holdResponse}${button?`<div class="claim-primary-buttons">${button}</div>`:''}${receiptRecovery?'<div data-claim-delivery-recovery></div>':''}${options.connectionNotice||''}</div>${form}${extras?`<div class="claim-primary-extra">${extras}</div>`:''}${claim.parent_id?`<p class="claim-primary-parent"><button type="button" data-claim-open="${claim.parent_id}">Open the claim this one corrects</button></p>`:''}${options.secondaryEvidence||''}</section>`;
+}
+async function openClaimDeliveryRecovery(context){
+ const claim=claimCurrent,detail=claimDetailCache(claim),scope=claimWorkspaceHost(context);
+ const host=scope?.querySelector('[data-claim-delivery-recovery]');
+ const button=scope?.querySelector('[data-claim-delivery-open]');
+ if(!host||!button||button.disabled||host.querySelector('form')||!detail)return;
+ const current=()=>claimContextCurrent(context)&&claimCurrent?.id===claim.id;
+ if(!current())return;
+ button.disabled=true;
+ try{
+  const attempt=claimMdDeliveryAttempt(detail,detail.claim_handoff||claim.claim_handoff);
+  const back=()=>{host.replaceChildren();button.hidden=false;button.focus({preventScroll:true});};
+  const opened=await mountClaimMdReceiptReview(host,attempt,{current,back,after:()=>refreshClaimInContext(claim.id,context,{quiet:true})});
+  if(current()&&button.isConnected){
+   if(!opened)host.innerHTML=`<button type="button" data-claim-existing-submission="${esc(attempt.submission_id)}">Review the claim file</button>`;
+   button.hidden=true;
+  }
+ }finally{if(button.isConnected)button.disabled=false;}
 }
 // Everything that is not the next step, under one collapsed heading. The panels themselves are the
 // ones already on the screen; only where they sit changes. The claim's own status and version stay
@@ -1349,7 +1373,11 @@ function updateClaimStatusSurfaces(claim,context=claimContextSnapshot(),detail={
  // Each section is swapped where it stands. The page is never written back as a whole: doing that
  // rebuilt every form on it and threw away what was being typed.
  if(typeof HTMLElement!=='undefined'&&host instanceof HTMLElement){
-  for(const [attribute,markup] of sections){const node=host.querySelector(`[${attribute}]`);if(node&&node.outerHTML!==markup)node.outerHTML=markup;}
+  for(const [attribute,markup] of sections){
+   const node=host.querySelector(`[${attribute}]`);
+   if(node?.querySelector('[data-claimmd-receipt-review]')&&markup.includes('data-claim-delivery-recovery'))continue;
+   if(node&&node.outerHTML!==markup)node.outerHTML=markup;
+  }
   return;
  }
  const page=host.innerHTML,next=sections.reduce((html,[attribute,markup])=>replaceMarkupSection(html,attribute,markup),page);
@@ -1590,11 +1618,12 @@ async function openWorklistClaim(id,intent={},launcher){
  if(quickFix?.claimInlineNeedsSave?.()&&!await quickFix.claimInlineSave())return;
  context.heldEditor=null;
  captureClaimDraft();
- const direct=['send','missing','correction'].includes(intent.kind);
+ const direct=['send','missing','correction','delivery'].includes(intent.kind);
  const detail=await showClaim(id,{historyOnly:intent.kind==='history',loadActivity:!direct});
  if(!detail||!claimContextCurrent(context)||context.claim!==id)return;
  syncClaimWorklistDrawer(context);
  if(context.historyOnly)return;
+ if(intent.kind==='delivery')await openClaimDeliveryRecovery(context);
  if(intent.kind==='correction')await openWorklistHeldFix(context,{index:intent.line,code:intent.procedure});
  if(intent.kind==='send'&&billingWrite()&&!context.drawerHost.querySelector('#claim-quick-fix'))await openClaimMdSubmissionReview(id,{releaseDraft:true,expectedVersion:detail.claim.version});
  if(intent.kind==='missing'&&billingWrite()){
@@ -1887,7 +1916,10 @@ document.addEventListener('click',e=>{const chip=e.target.closest?.('#claims-too
   const intent=claimWorklistIntent(b.dataset),context=claimContextSnapshot();
   if(intent?.kind==='resubmit'&&context.kind!=='encounter'&&await openClaimOnVisit(b.dataset.claimOpen,intent))return;
   if(context.kind==='worklist'&&(context.drawer||b.closest('[data-claim-worklist]')))await openWorklistClaim(b.dataset.claimOpen,intent,b);
-  else await showClaim(b.dataset.claimOpen,{historyOnly:intent?.kind==='history'});
+  else{
+   await showClaim(b.dataset.claimOpen,{historyOnly:intent?.kind==='history'});
+   if(intent?.kind==='delivery'&&claimCurrent?.id===b.dataset.claimOpen)await openClaimDeliveryRecovery(context);
+  }
   return;
  }
  if(b.hasAttribute('data-edit-claim')){claimEditor(claimCurrent.snapshot.account,claimCurrent);return;}
@@ -2234,6 +2266,8 @@ function openClaimQuickFix({focus=true}={}){
 }
 function claimInlineFormCurrent(form,context){return claimContextCurrent(context)&&claimCurrent?.id===form.dataset.claim;}
 document.addEventListener('click',event=>{
+ const delivery=event.target.closest?.('[data-claim-delivery-open]');
+ if(delivery){event.preventDefault();run(()=>openClaimDeliveryRecovery(claimContextSnapshot()));return;}
  const record=event.target.closest?.('[data-claim-missing] :is([data-claim-insurance],[data-claim-patient])');
  if(record){
   event.preventDefault();run(async()=>{

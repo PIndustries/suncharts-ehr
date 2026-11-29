@@ -7,6 +7,7 @@ use crate::{
     retrieval::{Observation, Page},
     stedi,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::future::Future;
@@ -433,6 +434,57 @@ fn file_receipt_id(value: &Value) -> Option<&str> {
 
 pub(crate) fn claim_receipt_id(value: &Value) -> Option<String> {
     id(value).filter(|value| value.parse::<u64>().is_ok_and(|value| value > 0))
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReceiptKind {
+    File,
+    Claim,
+}
+
+pub(crate) struct ManualReceipt<'a> {
+    pub(crate) provider_field: &'static str,
+    pub(crate) id: &'a str,
+    pub(crate) reference: String,
+}
+
+impl<'a> ManualReceipt<'a> {
+    pub(crate) fn parse(reference: &'a str, kind: Option<ReceiptKind>) -> Result<Self> {
+        let reference = reference.trim();
+        let (kind, id) = match kind {
+            Some(kind) => (kind, reference),
+            None => reference
+                .strip_prefix("claimmd-file:")
+                .map(|id| (ReceiptKind::File, id))
+                .or_else(|| {
+                    reference
+                        .strip_prefix("claimmd-claim:")
+                        .map(|id| (ReceiptKind::Claim, id))
+                })
+                .ok_or(Error::Invalid("Choose a Claim.MD file ID or claim ID."))?,
+        };
+        let (provider_field, prefix, valid) = match kind {
+            ReceiptKind::File => (
+                "fileid",
+                "claimmd-file",
+                file_receipt_id(&json!(id)).is_some(),
+            ),
+            ReceiptKind::Claim => (
+                "claimmd_id",
+                "claimmd-claim",
+                claim_receipt_id(&json!(id)).is_some(),
+            ),
+        };
+        if !valid {
+            return Err(Error::Invalid("Enter a valid numeric Claim.MD receipt ID."));
+        }
+        Ok(Self {
+            provider_field,
+            id,
+            reference: format!("{prefix}:{id}"),
+        })
+    }
 }
 
 /// `claimid` may echo the submitter's control. Only `claimmd_id` identifies the

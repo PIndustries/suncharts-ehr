@@ -2,9 +2,12 @@
 //! Durable gateway delivery. Ambiguous sends are held; retries require proof of non-receipt.
 use crate::{
     auth::{Actor, Role},
-    billing, claims, clearinghouse,
+    billing,
+    claimmd::{ManualReceipt, ReceiptKind},
+    claims, clearinghouse,
     error::{Error, Result},
     model::text,
+    retrieval::ClaimMdReceiptEvidence,
     State,
 };
 use axum::{
@@ -249,6 +252,15 @@ struct Decision {
     reason: String,
     #[serde(default)]
     reference: String,
+    claimmd_receipt_kind: Option<ReceiptKind>,
+    #[serde(default)]
+    staff_verified_receipt: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptCheck {
+    reference: String,
+    claimmd_receipt_kind: ReceiptKind,
 }
 pub fn router() -> Router<State> {
     Router::new()
@@ -257,6 +269,10 @@ pub fn router() -> Router<State> {
         .route("/api/v1/billing/submissions/{id}/delivery", post(queue))
         .route("/api/v1/billing/delivery/jobs/{id}", get(detail))
         .route("/api/v1/billing/delivery/jobs/{id}/actions", post(action))
+        .route(
+            "/api/v1/billing/delivery/jobs/{id}/claimmd-receipt/check",
+            post(check_claimmd_receipt),
+        )
 }
 async fn routes(a: Actor, ExtractState(s): ExtractState<State>) -> Result<Json<Value>> {
     a.staff()?;
@@ -402,11 +418,53 @@ async fn detail(
     a.staff()?;
     let mut tx = db(&s)?.begin().await?;
     let j = job(&mut tx, &a, id).await?;
+    let adapter = job_adapter(&mut tx, &j).await?;
     let events:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(e)-'tenant_id' FROM edi_delivery_events e WHERE tenant_id=$1 AND job_id=$2 ORDER BY version DESC").bind(a.tenant_id).bind(id).fetch_all(&mut *tx).await?;
     crate::postgres::audit(&mut tx, &a, "edi.delivery_read", id).await?;
     tx.commit().await?;
-    Ok(Json(json!({"job":j,"events":events})))
+    Ok(Json(json!({"job":j,"events":events,"adapter":adapter})))
 }
+
+// The worker creates this connection binding before leasing a Claim.MD send. It
+// remains available after disabling or replacing the account configuration.
+async fn job_adapter(tx: &mut Transaction<'_, Postgres>, j: &Job) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT c.adapter FROM edi_connections c
+         JOIN edi_submissions s ON s.tenant_id=c.tenant_id AND s.partner_id=c.partner_id
+         WHERE c.tenant_id=$1 AND c.route_key=$2 AND s.id=$3
+           AND c.usage=s.partner_snapshot#>>'{content,usage}'",
+    )
+    .bind(j.tenant_id)
+    .bind(&j.route_key)
+    .bind(j.submission_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+async fn check_claimmd_receipt(
+    a: Actor,
+    ExtractState(s): ExtractState<State>,
+    Path(id): Path<Uuid>,
+    Json(v): Json<ReceiptCheck>,
+) -> Result<Json<Value>> {
+    a.scheduling()?;
+    crate::access_policies::require_native(&s, &a, "claims", "view").await?;
+    let receipt = ManualReceipt::parse(&v.reference, Some(v.claimmd_receipt_kind))?;
+    let mut tx = db(&s)?.begin().await?;
+    billing::tenant_lock(&mut tx, &a).await?;
+    let j = job(&mut tx, &a, id).await?;
+    if j.status != "unknown" || job_adapter(&mut tx, &j).await?.as_deref() != Some("claim_md") {
+        return Err(Error::Conflict(
+            "This Claim.MD delivery is no longer awaiting reconciliation.",
+        ));
+    }
+    let out = clearinghouse::submission(&mut tx, &a, j.submission_id).await?;
+    let evidence =
+        crate::retrieval::claimmd_receipt_evidence(&mut tx, &a, j.id, &out, &receipt).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"outcome":evidence.outcome()})))
+}
+
 async fn delivered(
     tx: &mut Transaction<'_, Postgres>,
     a: &Actor,
@@ -455,21 +513,88 @@ async fn action(
     if j.version != version {
         return Err(Error::Conflict("delivery job changed; reload"));
     }
-    match(v.action.as_str(),j.status.as_str()){
- ("cancel","queued"|"retry"|"blocked")=>{sqlx::query("UPDATE edi_delivery_jobs SET status='cancelled',version=version+1 WHERE tenant_id=$1 AND id=$2").bind(a.tenant_id).bind(id).execute(&mut *tx).await?;}
- ("confirmed_not_received","unknown"|"blocked")=>{text(&v.reference,200)?;sqlx::query("UPDATE edi_delivery_jobs SET status='retry',next_attempt_at=now(),lease_id=NULL,lease_until=NULL,version=version+1 WHERE tenant_id=$1 AND id=$2").bind(a.tenant_id).bind(id).execute(&mut *tx).await?;}
- ("confirmed_received","unknown")=>{text(&v.reference,200)?;delivered(&mut tx,&a,&j,&v.reference,json!({"staff_verified_receipt":true,"reference":v.reference}),&v.reason).await?;}
- _=>return Err(Error::Conflict("delivery action is not allowed; uncertain sends require explicit receipt reconciliation"))}
+    if v.claimmd_receipt_kind.is_some() && v.action != "confirmed_received" {
+        return Err(Error::Invalid(
+            "A Claim.MD receipt ID applies only to confirmed delivery.",
+        ));
+    }
+    let reference = match (v.action.as_str(), j.status.as_str()) {
+        ("cancel", "queued" | "retry" | "blocked") => {
+            sqlx::query("UPDATE edi_delivery_jobs SET status='cancelled',version=version+1 WHERE tenant_id=$1 AND id=$2")
+                .bind(a.tenant_id).bind(id).execute(&mut *tx).await?;
+            v.reference
+        }
+        ("confirmed_not_received", "unknown" | "blocked") => {
+            text(&v.reference, 200)?;
+            sqlx::query("UPDATE edi_delivery_jobs SET status='retry',next_attempt_at=now(),lease_id=NULL,lease_until=NULL,version=version+1 WHERE tenant_id=$1 AND id=$2")
+                .bind(a.tenant_id).bind(id).execute(&mut *tx).await?;
+            v.reference
+        }
+        ("confirmed_received", "unknown") => {
+            let is_claimmd = job_adapter(&mut tx, &j).await?.as_deref() == Some("claim_md");
+            if is_claimmd {
+                crate::access_policies::require_native(&s, &a, "claims", "edit").await?;
+            }
+            reconcile_receipt(&mut tx, &a, &j, &v, is_claimmd).await?
+        }
+        _ => return Err(Error::Conflict("delivery action is not allowed; uncertain sends require explicit receipt reconciliation")),
+    };
     let j = event(
         &mut tx,
         &a,
         id,
         &v.reason,
-        json!({"action":v.action,"reference":v.reference,"origin":"staff_reconciliation"}),
+        json!({"action":v.action,"reference":reference,"origin":"staff_reconciliation"}),
     )
     .await?;
     tx.commit().await?;
     Ok(Json(json!(j)))
+}
+
+async fn reconcile_receipt(
+    tx: &mut Transaction<'_, Postgres>,
+    a: &Actor,
+    j: &Job,
+    v: &Decision,
+    is_claimmd: bool,
+) -> Result<String> {
+    if !is_claimmd {
+        if v.claimmd_receipt_kind.is_some() {
+            return Err(Error::Invalid("This job is not bound to Claim.MD."));
+        }
+        text(&v.reference, 200)?;
+        delivered(
+            tx,
+            a,
+            j,
+            &v.reference,
+            json!({"staff_verified_receipt":true,"reference":v.reference}),
+            &v.reason,
+        )
+        .await?;
+        return Ok(v.reference.clone());
+    }
+    let receipt = ManualReceipt::parse(&v.reference, v.claimmd_receipt_kind)?;
+    let out = clearinghouse::submission(tx, a, j.submission_id).await?;
+    let evidence = crate::retrieval::claimmd_receipt_evidence(tx, a, j.id, &out, &receipt).await?;
+    let reports = match evidence {
+        ClaimMdReceiptEvidence::Matched(reports) => reports,
+        ClaimMdReceiptEvidence::NotFound if v.staff_verified_receipt => Vec::new(),
+        ClaimMdReceiptEvidence::NotFound => return Err(Error::Conflict(
+            "Confirm that Claim.MD received this exact claim on the original connection before recording its receipt.",
+        )),
+        ClaimMdReceiptEvidence::NeedsReview => return Err(Error::Conflict(
+            "This Claim.MD receipt conflicts with saved delivery or claim evidence. Review the ID and the original attempt before recording delivery.",
+        )),
+    };
+    let proof = if reports.is_empty() {
+        "staff_verified_claimmd_receipt"
+    } else {
+        "matching_claimmd_response"
+    };
+    delivered(tx,a,j,&receipt.reference,json!({"staff_verified_receipt":true,"manual_verification":reports.is_empty(),"reference":receipt.reference,"adapter":"claim_md","proof":proof}),&v.reason).await?;
+    crate::retrieval::apply_claimmd_receipt_evidence(tx, a, out.id, reports).await?;
+    Ok(receipt.reference)
 }
 pub(crate) fn worker(t: Uuid) -> Actor {
     let now = Utc::now().timestamp();
