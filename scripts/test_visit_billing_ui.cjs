@@ -483,7 +483,7 @@ const index=fs.readFileSync('web/index.html','utf8');assert.ok(index.indexOf('/v
  // handlers do the opening. Prove the handler exists, then that a card click reaches it.
  const appSource=fs.readFileSync('web/app.js','utf8'),practiceBillingSource=fs.readFileSync('web/practice-billing.js','utf8');
  assert.match(appSource,/if\(button\.dataset\.chartSection\)\{showChartSection\(button\.dataset\.chartSection\);return;\}/,'a [data-chart-section] click opens that chart section');
- assert.match(practiceBillingSource,/if\(button\.hasAttribute\('data-billing-organizations'\)\)\{event\.preventDefault\(\);run\(showBillingOrganizations\);return;\}/,'[data-billing-organizations] opens practice billing setup');
+ assert.match(practiceBillingSource,/if\(button\.hasAttribute\('data-billing-organizations'\)\)\{event\.preventDefault\(\);run\(\(\)=>showBillingOrganizations\(button\.claimFixOrigin\)\);return;\}/,'practice billing setup receives the return link from the original claim');
  // "Edit patient details" / "Edit insurance" behave like a click on the matching chart control.
  let chartOpen=null;ctx.showChartSection=section=>{chartOpen=section;};
  const chartHandlers=(appSource.match(/document\.addEventListener\('click'/)||[]).length;assert.ok(chartHandlers,'app.js installs a click handler');
