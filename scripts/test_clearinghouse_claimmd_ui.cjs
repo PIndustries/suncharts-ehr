@@ -128,4 +128,27 @@ for(const file of ['web/claimmd-native.js','web/provider-settings.js','web/clear
  context.api=originalApi;
  console.log('PASS existing-submission workspace bridge guards identity, loading host and generation before publishing awaited claim data');
 
+ vm.runInContext(deliverySource,context,{filename:'web/delivery.js'});
+ nodes['edi-detail'].insertAdjacentHTML=(_position,html)=>{providerHtml+=html;};
+ const detail={
+  submission:{id:'synthetic-file',claim_id:'synthetic-claim',claim_version:2,version:1,status:'prepared',
+   claim_snapshot:{control_number:'SCTEST',snapshot:{patient:{given_name:'Avery',family_name:'Synthetic'}}},
+   partner_snapshot:{content:{name:'Synthetic gateway',usage:'T'}},payload:'ISA*SYNTHETIC~',payload_hash:'synthetic-hash',details:{}},
+  claim:{status:'ready',version:2,parent_id:'synthetic-earlier-claim'},events:[],acknowledgments:[],
+ };
+ context.api=async()=>({...detail,active_delivery_job_id:'synthetic-job'});
+ await vm.runInContext("showEdiSubmission('synthetic-file')",context);
+ assert.match(providerHtml,/data-delivery-open="synthetic-job">View existing delivery/);
+ assert.doesNotMatch(providerHtml,/Download 837P file|837P file contents|id="edi-action"|id="delivery-queue"/);
+ context.api=async()=>({...detail,payer_evidence_changed:true});
+ await vm.runInContext("showEdiSubmission('synthetic-file')",context);
+ assert.match(providerHtml,/payer response or routing changed/);
+ assert.match(providerHtml,/data-edi-view-claim="synthetic-earlier-claim">Review earlier claim/);
+ assert.doesNotMatch(providerHtml,/Download 837P file|837P file contents|id="delivery-queue"/);
+ context.api=async()=>({...detail,submission:{...detail.submission,payload:''},claim:{...detail.claim,status:'void',version:3}});
+ await vm.runInContext("showEdiSubmission('synthetic-file')",context);
+ assert.match(providerHtml,/Cancel this outdated file/);
+ assert.doesNotMatch(providerHtml,/Download 837P file|837P file contents|id="delivery-queue"|Already uploaded this file/);
+ console.log('PASS manual claim file view directs staff to existing delivery or refreshed payer evidence');
+
 })().catch(error=>{console.error(error);process.exitCode=1;});

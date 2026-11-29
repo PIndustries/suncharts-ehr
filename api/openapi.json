@@ -49212,7 +49212,8 @@
         "additionalProperties": false,
         "properties": {
           "submission": {
-            "$ref": "#/components/schemas/EdiSubmission"
+            "$ref": "#/components/schemas/EdiSubmission",
+            "description": "The payload is empty for canceled or outdated files and while an undelivered file is reserved or payer evidence has changed."
           },
           "claim": {
             "$ref": "#/components/schemas/Claim"
@@ -49232,6 +49233,15 @@
               "description": "Immutable original text/hash, parsed results, source link and attributed reason"
             }
           },
+          "active_delivery_job_id": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "Outstanding automated delivery for this claim, if any."
+          },
+          "payer_evidence_changed": {
+            "type": "boolean",
+            "description": "The payer response or routing for a prior claim requires review before export."
+          },
           "transport": {
             "enum": [
               "manual_file",
@@ -49248,6 +49258,8 @@
           "claim",
           "events",
           "acknowledgments",
+          "active_delivery_job_id",
+          "payer_evidence_changed",
           "transport",
           "network_sender_configured"
         ]

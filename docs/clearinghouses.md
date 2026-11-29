@@ -23,6 +23,10 @@ seconds. By default, routine calls pause once tracked use reaches 80 in a
 rolling minute. On-demand checks and queued claim submissions can use the
 remaining allowance, up to 100 calls. A rate-limit response delays further
 calls for that key. Uncertain deliveries stay available for reconciliation.
+If a claim already has an outstanding delivery, open **View existing delivery**
+from the claim file. SunCharts withholds new copies of that file while the job is
+open. If newer payer evidence changes whether a corrected claim can be sent,
+review the earlier claim before exporting its corrected file.
 
 Workers using the same key in one EHR database share a usage counter. Set
 `CLAIMMD_API_REQUESTS_PER_MINUTE` to the same value on every worker in that

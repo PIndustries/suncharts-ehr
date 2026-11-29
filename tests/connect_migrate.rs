@@ -5523,19 +5523,24 @@ async fn edi_cancellation_controls_and_technical_rejection_keep_retry_history() 
             .0,
         428
     );
-    assert_eq!(
-        schedule_call(
-            &r,
-            &a,
-            "POST",
-            &format!("{sp}/actions"),
-            json!({"action":"cancel","reason":"Correct profile before handoff"}),
-            Some(1)
-        )
-        .await
-        .0,
-        200
-    );
+    let (status, cancelled) = schedule_call(
+        &r,
+        &a,
+        "POST",
+        &format!("{sp}/actions"),
+        json!({"action":"cancel","reason":"Correct profile before handoff"}),
+        Some(1),
+    )
+    .await;
+    assert_eq!(status, 200, "{cancelled}");
+    assert_eq!(cancelled["payload"], "");
+    let (status, detail) = schedule_call(&r, &a, "GET", &sp, Value::Null, None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["submission"]["payload"], "");
+    let (status, replay) = schedule_call(&r, &a, "POST", &path, request.clone(), Some(2)).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["id"], first["id"]);
+    assert_eq!(replay["payload"], "");
     assert_eq!(
         schedule_call(&r, &a, "GET", &format!("{sp}/file"), Value::Null, None)
             .await
@@ -5767,6 +5772,16 @@ async fn ambiguous_delivery_requires_receipt_reconciliation_and_expired_lease_ne
     use suncharts_engine::delivery::{Config, Route};
     let (r, db, a, _) = setup().await;
     let (c, p, out) = automated_fixture(&r, &a).await;
+    let cp = format!("/api/v1/billing/claims/{}", c["id"].as_str().unwrap());
+    let sp = format!(
+        "/api/v1/billing/submissions/{}",
+        out["id"].as_str().unwrap()
+    );
+    let (_, before) = schedule_call(&r, &a, "GET", &sp, Value::Null, None).await;
+    assert!(before["submission"]["payload"]
+        .as_str()
+        .unwrap()
+        .starts_with("ISA"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/claims", listener.local_addr().unwrap());
     let gateway = Router::new().route(
@@ -5806,6 +5821,15 @@ async fn ambiguous_delivery_requires_receipt_reconciliation_and_expired_lease_ne
     );
     let (_, j) = schedule_call(&r, &a, "GET", &jp, Value::Null, None).await;
     assert_eq!(j["job"]["status"], "unknown");
+    let (status, _) = schedule_call(&r, &a, "GET", &format!("{sp}/file"), Value::Null, None).await;
+    assert_eq!(
+        status, 409,
+        "The file cannot be exported while delivery is unresolved"
+    );
+    let (status, detail) = schedule_call(&r, &a, "GET", &sp, Value::Null, None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["active_delivery_job_id"], j["job"]["id"]);
+    assert_eq!(detail["submission"]["payload"], "");
     assert!(!suncharts_engine::delivery::process_one(&db, &config)
         .await
         .unwrap());
@@ -5833,9 +5857,14 @@ async fn ambiguous_delivery_requires_receipt_reconciliation_and_expired_lease_ne
     let(s,j)=schedule_call(&r,&a,"POST",&format!("{jp}/actions"),json!({"action":"confirmed_received","reference":"SYN-VERIFIED-RECEIPT","reason":"Independently checked synthetic gateway receipt"}),Some(4)).await;
     assert_eq!(s, 200, "{j}");
     assert_eq!(j["status"], "delivered");
-    let cp = format!("/api/v1/billing/claims/{}", c["id"].as_str().unwrap());
     let (_, claim) = schedule_call(&r, &a, "GET", &cp, Value::Null, None).await;
     assert_eq!(claim["claim"]["status"], "submitted");
+    let (_, archived) = schedule_call(&r, &a, "GET", &sp, Value::Null, None).await;
+    assert!(archived["active_delivery_job_id"].is_null());
+    assert_eq!(
+        archived["submission"]["payload"],
+        before["submission"]["payload"]
+    );
     server.abort();
 }
 
@@ -9492,7 +9521,42 @@ async fn provider_settlements_recoupment_cases_and_reversals_never_allocate_pati
 #[tokio::test]
 async fn clp22_exact_original_recovery_posts_and_unwinds_without_double_recoupment() {
     let (r, db, a, _) = setup().await;
-    let (_p, payer, c, original) = posted_era_fixture(&r, &a).await;
+    let (p, payer, c, original) = posted_era_fixture(&r, &a).await;
+    let patient = p["id"].as_str().unwrap();
+    let account = c["account_id"].as_str().unwrap();
+    let summary_path =
+        format!("/api/v1/patients/{patient}/billing/visit-summary?account_id={account}");
+    let read_summary = || async {
+        let (status, summary) =
+            schedule_call(&r, &a, "GET", &summary_path, Value::Null, None).await;
+        assert_eq!(status, 200, "{summary}");
+        summary
+    };
+    let appointment = read_summary().await["visit"]["appointment_id"].clone();
+    let (status, receipt) = schedule_call(
+        &r,
+        &a,
+        "POST",
+        &format!("/api/v1/patients/{patient}/billing/copays"),
+        json!({
+            "request_id":Uuid::new_v4(),"appointment_id":appointment,"coverage_id":null,
+            "amount_cents":1000,"method":"cash","reference":"","occurred_on":"2026-10-01",
+            "reason":"Synthetic patient receipt independent of the payer recovery","received_confirmed":true
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["allocated_cents"], 1000);
+    let assert_totals = |summary: &Value, paid: i64, adjusted: i64, balance: i64| {
+        assert_eq!(summary["insurance"]["paid_cents"], paid);
+        assert_eq!(summary["insurance"]["adjusted_cents"], adjusted);
+        assert_eq!(summary["patient"]["received_cents"], 1000);
+        assert_eq!(summary["patient"]["receipts_applied_cents"], 1000);
+        assert_eq!(summary["balance_cents"], balance);
+    };
+    let original_summary = read_summary().await;
+    assert_totals(&original_summary, 8000, 2550, 1000);
     let mut doc = era_document(&c);
     doc["trace"] = json!("SYN-REVERSAL-22");
     doc["total_paid_cents"] = json!(0);
@@ -9513,7 +9577,11 @@ async fn clp22_exact_original_recovery_posts_and_unwinds_without_double_recoupme
     let ep = format!("/api/v1/billing/remittances/{}", e["id"].as_str().unwrap());
     let(s,v)=schedule_call(&r,&a,"PUT",&format!("{ep}/provider-adjustments"),json!({"decisions":[{"index":0,"category":"overpayment_offset","original_remittance_id":original["id"]}],"reason":"Verified negative WO offsets reversal; not a new patient recoupment"}),Some(1)).await;
     assert_eq!(s, 200, "{v}");
-    let mut m = json!({"row_index":0,"claim_id":c["id"],"claim_version":c["version"],"account_version":3,"writeoff_adjustments":[],"reverses_remittance_id":original["id"],"reverses_row_index":0});
+    let mut m = json!({
+        "row_index":0,"claim_id":c["id"],"claim_version":c["version"],
+        "account_version":original_summary["account"]["version"],"writeoff_adjustments":[],
+        "reverses_remittance_id":original["id"],"reverses_row_index":0
+    });
     let mut bad = m.clone();
     bad["reverses_row_index"] = json!(1);
     assert_eq!(
@@ -9559,7 +9627,7 @@ async fn clp22_exact_original_recovery_posts_and_unwinds_without_double_recoupme
             .fetch_one(&db)
             .await
             .unwrap(),
-        -10550
+        -11550
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM era_claim_recoveries")
@@ -9589,12 +9657,13 @@ async fn clp22_exact_original_recovery_posts_and_unwinds_without_double_recoupme
     )
     .await;
     assert_eq!(s, 200, "{v}");
+    assert_totals(&read_summary().await, 0, 0, 11550);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT sum(effect_cents)::bigint FROM billing_entries")
             .fetch_one(&db)
             .await
             .unwrap(),
-        0
+        -1000
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM era_recoupment_cases")
@@ -9630,12 +9699,13 @@ async fn clp22_exact_original_recovery_posts_and_unwinds_without_double_recoupme
     )
     .await;
     assert_eq!(s, 200, "{v}");
+    assert_totals(&read_summary().await, 8000, 2550, 1000);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT sum(effect_cents)::bigint FROM billing_entries")
             .fetch_one(&db)
             .await
             .unwrap(),
-        -10550
+        -11550
     );
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT status FROM ehr_claims")

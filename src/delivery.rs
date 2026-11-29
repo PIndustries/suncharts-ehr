@@ -205,13 +205,29 @@ pub(crate) async fn ensure_unreserved(
         Ok(())
     }
 }
+pub(crate) async fn active_claim_delivery(
+    tx: &mut Transaction<'_, Postgres>,
+    a: &Actor,
+    id: Uuid,
+) -> Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT j.id FROM edi_delivery_jobs j
+         JOIN edi_submissions s ON s.tenant_id=j.tenant_id AND s.id=j.submission_id
+         WHERE j.tenant_id=$1 AND s.claim_id=$2
+           AND j.status IN ('queued','leased','retry','unknown','blocked')
+         ORDER BY j.created_at,j.id LIMIT 1",
+    )
+    .bind(a.tenant_id)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
 pub(crate) async fn ensure_claim_unreserved(
     tx: &mut Transaction<'_, Postgres>,
     a: &Actor,
     id: Uuid,
 ) -> Result<()> {
-    let locked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM edi_delivery_jobs j JOIN edi_submissions s ON s.tenant_id=j.tenant_id AND s.id=j.submission_id WHERE j.tenant_id=$1 AND s.claim_id=$2 AND j.status IN ('queued','leased','retry','unknown','blocked'))").bind(a.tenant_id).bind(id).fetch_one(&mut **tx).await?;
-    if locked {
+    if active_claim_delivery(tx, a, id).await?.is_some() {
         Err(Error::Conflict(
             "claim is reserved for automated delivery; reconcile the delivery job first",
         ))
