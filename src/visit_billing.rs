@@ -201,7 +201,9 @@ async fn claim_views(
 /// Money and claim position of charge accounts, for any number of them in a fixed number
 /// of queries. Every screen that shows what a patient owes reads it from here: the visit
 /// card, the patient banner, the schedule and the patient billing page.
-const BALANCES: &str = r#"WITH acct AS (
+/// Reversing an ERA recovery appends a reversal of a reversal. Each entry keeps its
+/// signed effect but inherits the kind and party of the original entry in its chain.
+const BALANCES: &str = r#"WITH RECURSIVE acct AS (
  SELECT b.tenant_id,b.id,b.patient_id,b.status,b.version,b.total_cents,v.status AS visit_status,v.appointment_id,b.visit_id,
   b.status='posted' AS posted,
   b.coverage_snapshot IS NOT NULL AS insured,
@@ -209,17 +211,28 @@ const BALANCES: &str = r#"WITH acct AS (
   CASE WHEN jsonb_typeof(b.coverage_snapshot->'coverage'->'content'->'copay_cents')='number' THEN (b.coverage_snapshot->'coverage'->'content'->>'copay_cents')::bigint END AS copay
  FROM billing_accounts b LEFT JOIN visits v ON v.tenant_id=b.tenant_id AND v.id=b.visit_id AND v.patient_id=b.patient_id
  WHERE b.tenant_id=$1 AND b.status<>'void' AND (NOT $6 OR b.status='posted') AND ($2::uuid[] IS NULL OR b.patient_id=ANY($2)) AND ($3::uuid[] IS NULL OR b.id=ANY($3))
+), reversal_sources AS (
+ SELECT e.tenant_id,e.account_id,e.id,o.kind AS original_kind,o.content->>'party' AS party,o.content ? 'copay_receipt_id' AS is_copay
+ FROM billing_entries e
+ JOIN billing_entries o ON o.tenant_id=e.tenant_id AND o.account_id=e.account_id AND o.id=e.reverses_id
+ WHERE e.tenant_id=$1 AND e.account_id IN (SELECT id FROM acct) AND e.kind='reversal' AND o.kind<>'reversal'
+ UNION ALL
+ SELECT e.tenant_id,e.account_id,e.id,r.original_kind,r.party,r.is_copay
+ FROM reversal_sources r
+ JOIN billing_entries e ON e.tenant_id=r.tenant_id AND e.account_id=r.account_id AND e.reverses_id=r.id
+ WHERE e.kind='reversal'
 ), ledger AS (
  SELECT x.account_id,sum(x.effect_cents)::bigint AS net,
   coalesce(-sum(x.effect_cents) FILTER (WHERE x.party='patient'),0)::bigint AS patient_credit,
   coalesce(-sum(x.effect_cents) FILTER (WHERE x.party='patient' AND (x.kind='payment' OR (x.kind='reversal' AND x.original_kind='payment') OR (x.kind='adjustment_debit' AND (x.content->>'managed_payment_id' IS NOT NULL OR x.content->>'hosted_copay_operation_id' IS NOT NULL OR x.content->>'invoice_checkout_operation_id' IS NOT NULL)))),0)::bigint AS patient_payments,
   coalesce(-sum(x.effect_cents) FILTER (WHERE x.party='insurer' AND (x.kind='payment' OR (x.kind='reversal' AND x.original_kind='payment'))),0)::bigint AS insurer_paid,
-  coalesce(-sum(x.effect_cents) FILTER (WHERE x.source ? 'copay_receipt_id'),0)::bigint AS receipts_applied,
+  coalesce(-sum(x.effect_cents) FILTER (WHERE x.is_copay),0)::bigint AS receipts_applied,
   coalesce(bool_or(x.content->>'test_mode'='true'),false) AS test_activity,
   max(x.created_at) AS last_entry_at
- FROM (SELECT e.account_id,e.effect_cents,e.kind,e.content,e.created_at,o.kind AS original_kind,coalesce(o.content,e.content) AS source,
-   CASE WHEN e.kind='reversal' THEN o.content->>'party' ELSE e.content->>'party' END AS party
-  FROM billing_entries e LEFT JOIN billing_entries o ON o.tenant_id=e.tenant_id AND o.account_id=e.account_id AND o.id=e.reverses_id
+ FROM (SELECT e.account_id,e.effect_cents,e.kind,e.content,e.created_at,r.original_kind,
+   CASE WHEN e.kind='reversal' THEN r.party ELSE e.content->>'party' END AS party,
+   coalesce(r.is_copay,e.content ? 'copay_receipt_id') AS is_copay
+  FROM billing_entries e LEFT JOIN reversal_sources r ON r.tenant_id=e.tenant_id AND r.account_id=e.account_id AND r.id=e.id
   WHERE e.tenant_id=$1 AND e.account_id IN (SELECT id FROM acct)) x GROUP BY x.account_id
 ), desk AS (
  SELECT z.appointment_id,

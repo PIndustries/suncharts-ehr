@@ -9505,7 +9505,7 @@
     "/api/v1/billing/delivery/jobs/{id}/actions": {
       "post": {
         "operationId": "ediDeliveryDecision",
-        "description": "Cancel unsent/blocked jobs or explicitly reconcile uncertain receipt with reference/reason. Leased jobs cannot be cancelled. No automatic resend after ambiguous I/O.",
+        "description": "Cancel unsent or blocked jobs, or explicitly reconcile an uncertain attempt. For Claim.MD confirmation, provide a typed provider ID. Saved matching responses attach to the original submission. If none is saved, explicit verification with Claim.MD is required. Conflicting evidence requires review. Confirmation never sends the file again.",
         "security": [
           {
             "oauth2": [
@@ -9579,6 +9579,35 @@
               }
             }
           }
+        }
+      }
+    },
+    "/api/v1/billing/delivery/jobs/{id}/claimmd-receipt/check": {
+      "post": {
+        "operationId": "checkClaimMdDeliveryReceipt",
+        "description": "Compare a typed Claim.MD receipt with saved status responses on the original attempted connection. Reads saved evidence without contacting the provider, changing the delivery, or treating an absent response as proof of non-receipt.",
+        "security": [
+          {"oauth2": ["billing.write"]},
+          {"browserSession": []}
+        ],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClaimMdDeliveryReceiptCheck"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Reviewed saved evidence for this receipt and attempt",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClaimMdDeliveryReceiptCheckResult"}}}
+          },
+          "400": {"description": "Invalid receipt kind or ID"},
+          "401": {"description": "Authentication required"},
+          "403": {"description": "Role or billing scope denied"},
+          "404": {"description": "Tenant-scoped delivery job not found"},
+          "409": {"description": "The job is not an uncertain Claim.MD delivery"},
+          "500": {"description": "Database failure"}
         }
       }
     },
@@ -49212,7 +49241,8 @@
         "additionalProperties": false,
         "properties": {
           "submission": {
-            "$ref": "#/components/schemas/EdiSubmission"
+            "$ref": "#/components/schemas/EdiSubmission",
+            "description": "The payload is empty for canceled or outdated files and while an undelivered file is reserved or payer evidence has changed."
           },
           "claim": {
             "$ref": "#/components/schemas/Claim"
@@ -49232,6 +49262,15 @@
               "description": "Immutable original text/hash, parsed results, source link and attributed reason"
             }
           },
+          "active_delivery_job_id": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "Outstanding automated delivery for this claim, if any."
+          },
+          "payer_evidence_changed": {
+            "type": "boolean",
+            "description": "The payer response or routing for a prior claim requires review before export."
+          },
           "transport": {
             "enum": [
               "manual_file",
@@ -49248,6 +49287,8 @@
           "claim",
           "events",
           "acknowledgments",
+          "active_delivery_job_id",
+          "payer_evidence_changed",
           "transport",
           "network_sender_configured"
         ]
@@ -49388,7 +49429,16 @@
           },
           "reference": {
             "type": "string",
-            "maxLength": 200
+            "maxLength": 200,
+            "description": "Provider ID for a typed Claim.MD confirmation. Previously canonical Claim.MD references and ordinary references for other adapters are also accepted."
+          },
+          "claimmd_receipt_kind": {
+            "enum": ["file", "claim"],
+            "description": "Required for a raw Claim.MD ID. A file ID is at most 40 ASCII digits and contains a nonzero digit. A claim ID is a nonzero unsigned 64-bit integer expressed in ASCII digits."
+          },
+          "staff_verified_receipt": {
+            "type": "boolean",
+            "description": "Required to record a Claim.MD receipt without a saved matching response. Staff independently verified the exact claim and receipt on the original connection."
           },
           "reason": {
             "type": "string",
@@ -49400,6 +49450,26 @@
           "action",
           "reason"
         ]
+      },
+      "ClaimMdDeliveryReceiptCheck": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "reference": {"type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[0-9]+$"},
+          "claimmd_receipt_kind": {"enum": ["file", "claim"]}
+        },
+        "required": ["reference", "claimmd_receipt_kind"]
+      },
+      "ClaimMdDeliveryReceiptCheckResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "outcome": {
+            "enum": ["matched", "not_found", "needs_review"],
+            "description": "A saved response matches this attempt, there is no saved response for this ID on the available original connection, or the evidence needs review because the original connection is unavailable or the ID or response conflicts with the saved attempt."
+          }
+        },
+        "required": ["outcome"]
       },
       "EdiDeliveryJob": {
         "type": "object",
@@ -49567,6 +49637,10 @@
         "properties": {
           "job": {
             "$ref": "#/components/schemas/EdiDeliveryJob"
+          },
+          "adapter": {
+            "enum": ["gateway", "stedi", "claim_md", "office_ally_sftp", "availity_sftp", null],
+            "description": "Adapter recorded for the attempted connection, when available."
           },
           "events": {
             "type": "array",

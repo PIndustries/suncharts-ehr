@@ -372,6 +372,152 @@ fn claimmd_identity_matches(evidence: &Value, frozen: &Value) -> bool {
         && nonempty_equal(&evidence["fdos"], &account["content"]["service_date"])
 }
 
+pub(crate) enum ClaimMdReceiptEvidence {
+    Matched(Vec<(Uuid, Value)>),
+    NotFound,
+    NeedsReview,
+}
+
+impl ClaimMdReceiptEvidence {
+    pub(crate) fn outcome(&self) -> &'static str {
+        match self {
+            Self::Matched(_) => "matched",
+            Self::NotFound => "not_found",
+            Self::NeedsReview => "needs_review",
+        }
+    }
+}
+
+/// Use only saved API responses from the job's original bound route. A file ID may
+/// cover several patients, so it is never enough on its own to confirm receipt.
+pub(crate) async fn claimmd_receipt_evidence(
+    tx: &mut Transaction<'_, Postgres>,
+    a: &Actor,
+    job_id: Uuid,
+    out: &crate::clearinghouse::Submission,
+    receipt: &crate::claimmd::ManualReceipt<'_>,
+) -> Result<ClaimMdReceiptEvidence> {
+    let (receipt_already_used, original_connection_unavailable): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM edi_delivery_jobs prior
+             WHERE prior.tenant_id=target.tenant_id AND prior.route_key=target.route_key
+               AND prior.id<>target.id AND prior.status='delivered'
+               AND ((split_part(prior.receipt_reference,':',1)=split_part($3,':',1)
+                     AND ltrim(split_part(prior.receipt_reference,':',2),'0')=ltrim($4,'0'))
+                 OR (prior.receipt->>'staff_verified_receipt'='true'
+                     AND ltrim(prior.receipt_reference,'0')=ltrim($4,'0')))),
+           c.paused OR EXISTS(SELECT 1 FROM edi_provider_settings settings
+             WHERE settings.tenant_id=c.tenant_id AND settings.partner_id=c.partner_id
+               AND starts_with(c.route_key,'native_claimmd_'||replace(settings.id::text,'-','')||'_')
+               AND (c.route_key<>'native_claimmd_'||replace(settings.id::text,'-','')||'_'||settings.credential_revision::text
+                 OR NOT (settings.enabled AND settings.verified)))
+         FROM edi_delivery_jobs target
+         JOIN edi_connections c ON c.tenant_id=target.tenant_id AND c.route_key=target.route_key
+         WHERE target.tenant_id=$1 AND target.id=$2",
+    )
+    .bind(a.tenant_id)
+    .bind(job_id)
+    .bind(&receipt.reference)
+    .bind(receipt.id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if receipt_already_used {
+        return Ok(ClaimMdReceiptEvidence::NeedsReview);
+    }
+    let rows: Vec<(Uuid, Value, Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT r.id,r.parse_summary,r.native_id,
+                coalesce(r.received_at >= (
+                  SELECT max(e.created_at) FROM edi_delivery_events e
+                  WHERE e.tenant_id=j.tenant_id AND e.job_id=j.id
+                    AND e.evidence->>'attempt'=j.attempts::text
+                    AND e.evidence->>'submission_id'=j.submission_id::text),false)
+         FROM edi_delivery_jobs j
+         JOIN edi_connections c ON c.tenant_id=j.tenant_id AND c.route_key=j.route_key
+         JOIN edi_remote_reports r ON r.tenant_id=c.tenant_id AND r.route_key=c.route_key
+         WHERE j.tenant_id=$1 AND j.id=$2 AND j.submission_id=$3 AND j.status='unknown'
+           AND c.adapter='claim_md' AND c.partner_id=$4
+           AND r.format='claimmd_status' AND r.status='retrieved'
+           AND r.metadata->>'source'='claimmd_response_api'
+           AND ltrim(r.parse_summary->>($5::text),'0')=ltrim($6,'0')
+         ORDER BY r.received_at,CASE WHEN r.metadata->>'response_id' ~ '^[0-9]{1,20}$'
+                  THEN (r.metadata->>'response_id')::numeric END,r.id LIMIT 201",
+    )
+    .bind(a.tenant_id)
+    .bind(job_id)
+    .bind(out.id)
+    .bind(out.partner_id)
+    .bind(receipt.provider_field)
+    .bind(receipt.id)
+    .fetch_all(&mut **tx)
+    .await?;
+    if rows.is_empty() {
+        // An attestation can supplement a missing response only while the
+        // original account is available. A paused or replaced connection cannot
+        // lend the new account's evidence to the old attempt.
+        return Ok(if original_connection_unavailable {
+            ClaimMdReceiptEvidence::NeedsReview
+        } else {
+            ClaimMdReceiptEvidence::NotFound
+        });
+    }
+    if rows.len() > 200 {
+        return Ok(ClaimMdReceiptEvidence::NeedsReview);
+    }
+    let mut reports = Vec::new();
+    let mut claim_id = None;
+    for (id, evidence, linked, current_attempt) in rows {
+        // The native upload sends the attempt's own control number in `pcn`.
+        // An imported external alias cannot identify an ambiguous native send.
+        if evidence["pcn"].as_str().map(str::trim)
+            != out.claim_snapshot["control_number"].as_str().map(str::trim)
+            || !claimmd_identity_matches(&evidence, &out.claim_snapshot)
+        {
+            continue;
+        }
+        if linked.is_some() || !current_attempt {
+            return Ok(ClaimMdReceiptEvidence::NeedsReview);
+        }
+        if let Some(provider_id) = crate::claimmd::claim_receipt_id(&evidence["claimmd_id"]) {
+            let provider_id = provider_id.trim_start_matches('0').to_owned();
+            if claim_id.as_ref().is_some_and(|prior| prior != &provider_id) {
+                return Ok(ClaimMdReceiptEvidence::NeedsReview);
+            }
+            claim_id = Some(provider_id);
+        }
+        reports.push((id, evidence));
+    }
+    Ok(if reports.is_empty() {
+        ClaimMdReceiptEvidence::NeedsReview
+    } else {
+        ClaimMdReceiptEvidence::Matched(reports)
+    })
+}
+
+pub(crate) async fn apply_claimmd_receipt_evidence(
+    tx: &mut Transaction<'_, Postgres>,
+    a: &Actor,
+    submission: Uuid,
+    reports: Vec<(Uuid, Value)>,
+) -> Result<()> {
+    for (report, evidence) in reports {
+        let reason = "Matched Claim.MD response to a verified delivery receipt";
+        link_evidence(tx, a, report, "submission", submission, reason, true).await?;
+        let applied = apply_claimmd_status(tx, a, report, submission, &evidence).await?;
+        sqlx::query("UPDATE edi_submissions SET version=version+1 WHERE tenant_id=$1 AND id=$2")
+            .bind(a.tenant_id)
+            .bind(submission)
+            .execute(&mut **tx)
+            .await?;
+        crate::clearinghouse::event(tx,a,submission,reason,json!({"retrieved_report_id":report,"provider":"claim_md","clinical_status_changed":applied!="none","claim_status":applied,"status_evidence":evidence,"origin":"staff_receipt_reconciliation"})).await?;
+        sqlx::query("UPDATE edi_remote_reports SET last_result='status_applied',version=version+1 WHERE tenant_id=$1 AND id=$2")
+            .bind(a.tenant_id)
+            .bind(report)
+            .execute(&mut **tx)
+            .await?;
+        report_event(tx, a, report, reason, json!({"claim_status":applied})).await?;
+    }
+    Ok(())
+}
+
 async fn apply_claimmd_status(
     tx: &mut Transaction<'_, Postgres>,
     a: &Actor,
@@ -496,8 +642,27 @@ async fn attach_claimmd_status(
     // delivery it belongs to can be confirmed after the response arrived, and the provider
     // feed is replayed after a cursor reset. `status='retrieved'` and `native_id IS NULL` keep
     // an attached or quarantined report out of the loop, so an applied report stays applied.
-    let reports: Vec<(Uuid, Value, Option<String>)> = sqlx::query_as("SELECT r.id,r.parse_summary,r.last_result FROM edi_remote_reports r WHERE r.tenant_id=$1 AND r.route_key=$2 AND r.format='claimmd_status' AND r.status='retrieved' AND r.native_id IS NULL AND r.metadata->>'source'='claimmd_response_api' AND r.last_result IS DISTINCT FROM 'control_number_needs_review' AND (EXISTS (SELECT 1 FROM edi_delivery_jobs j WHERE j.tenant_id=r.tenant_id AND j.route_key=r.route_key AND j.status='delivered' AND (j.receipt_reference='claimmd-file:'||(r.parse_summary->>'fileid') OR j.receipt_reference='claimmd-claim:'||(r.parse_summary->>'claimmd_id'))) OR (coalesce(r.parse_summary->>'fileid','')='' AND coalesce(r.parse_summary->>'claimmd_id','')='')) ORDER BY coalesce(r.last_result='identity_match_needs_review',false),r.received_at,CASE WHEN r.metadata->>'response_id' ~ '^[0-9]{1,20}$' THEN (r.metadata->>'response_id')::numeric END,r.id LIMIT 200")
-        .bind(a.tenant_id).bind(key).fetch_all(&mut **tx).await?;
+    let reports: Vec<(Uuid, Value, Option<String>)> = sqlx::query_as(
+        "SELECT r.id,r.parse_summary,r.last_result FROM edi_remote_reports r
+         WHERE r.tenant_id=$1 AND r.route_key=$2 AND r.format='claimmd_status'
+           AND r.status='retrieved' AND r.native_id IS NULL
+           AND r.metadata->>'source'='claimmd_response_api'
+           AND r.last_result IS DISTINCT FROM 'control_number_needs_review'
+           AND (EXISTS(SELECT 1 FROM edi_delivery_jobs j WHERE j.tenant_id=r.tenant_id
+                  AND j.route_key=r.route_key AND j.status='delivered'
+                  AND ((split_part(j.receipt_reference,':',1)='claimmd-file'
+                        AND ltrim(split_part(j.receipt_reference,':',2),'0')=ltrim(r.parse_summary->>'fileid','0'))
+                    OR (split_part(j.receipt_reference,':',1)='claimmd-claim'
+                        AND ltrim(split_part(j.receipt_reference,':',2),'0')=ltrim(r.parse_summary->>'claimmd_id','0'))))
+                OR (coalesce(r.parse_summary->>'fileid','')='' AND coalesce(r.parse_summary->>'claimmd_id','')=''))
+         ORDER BY coalesce(r.last_result='identity_match_needs_review',false),r.received_at,
+                  CASE WHEN r.metadata->>'response_id' ~ '^[0-9]{1,20}$'
+                    THEN (r.metadata->>'response_id')::numeric END,r.id LIMIT 200",
+    )
+    .bind(a.tenant_id)
+    .bind(key)
+    .fetch_all(&mut **tx)
+    .await?;
     for (report, evidence, prior_result) in reports {
         let references = crate::claimmd::receipt_references(&evidence);
         let candidates: Vec<(Uuid, Value)> = if references.is_empty() {
@@ -509,8 +674,21 @@ async fn attach_claimmd_status(
             // still resolved by the identity rule below rather than guessed at.
             control_number_candidates(tx, a, key, &evidence).await?
         } else {
-            sqlx::query_as("SELECT DISTINCT s.id,s.claim_snapshot FROM edi_submissions s JOIN edi_delivery_jobs j ON j.tenant_id=s.tenant_id AND j.submission_id=s.id JOIN edi_connections c ON c.tenant_id=j.tenant_id AND c.route_key=j.route_key AND c.partner_id=s.partner_id WHERE j.tenant_id=$1 AND j.route_key=$2 AND j.status='delivered' AND s.status='delivered' AND j.receipt_reference=ANY($3)")
-                .bind(a.tenant_id).bind(key).bind(&references).fetch_all(&mut **tx).await?
+            sqlx::query_as(
+                "SELECT DISTINCT s.id,s.claim_snapshot FROM edi_submissions s
+                 JOIN edi_delivery_jobs j ON j.tenant_id=s.tenant_id AND j.submission_id=s.id
+                 JOIN edi_connections c ON c.tenant_id=j.tenant_id AND c.route_key=j.route_key
+                   AND c.partner_id=s.partner_id
+                 WHERE j.tenant_id=$1 AND j.route_key=$2 AND j.status='delivered' AND s.status='delivered'
+                   AND EXISTS(SELECT 1 FROM unnest($3::text[]) AS receipt(reference)
+                     WHERE split_part(j.receipt_reference,':',1)=split_part(receipt.reference,':',1)
+                       AND ltrim(split_part(j.receipt_reference,':',2),'0')=ltrim(split_part(receipt.reference,':',2),'0'))",
+            )
+            .bind(a.tenant_id)
+            .bind(key)
+            .bind(&references)
+            .fetch_all(&mut **tx)
+            .await?
         };
         let matches: Vec<_> = candidates
             .iter()
@@ -1086,19 +1264,19 @@ pub async fn check_claimmd_status(
     a.staff()?;
     let mut tx = pool.begin().await?;
     crate::claims::claim_row(&mut tx, a, id).await?;
-    let job: Option<(String, String)> = sqlx::query_as("SELECT j.route_key,j.receipt_reference FROM edi_delivery_jobs j JOIN edi_submissions s ON s.tenant_id=j.tenant_id AND s.id=j.submission_id WHERE j.tenant_id=$1 AND s.claim_id=$2 AND j.status='delivered' AND j.receipt_reference LIKE 'claimmd-%' ORDER BY j.created_at DESC,j.id DESC LIMIT 1")
+    let job: Option<(String, String, Uuid)> = sqlx::query_as("SELECT j.route_key,j.receipt_reference,j.submission_id FROM edi_delivery_jobs j JOIN edi_submissions s ON s.tenant_id=j.tenant_id AND s.id=j.submission_id WHERE j.tenant_id=$1 AND s.claim_id=$2 AND j.status='delivered' AND j.receipt_reference LIKE 'claimmd-%' ORDER BY j.created_at DESC,j.id DESC LIMIT 1")
         .bind(a.tenant_id).bind(id).fetch_optional(&mut *tx).await?;
     // A file receipt wins at delivery time; the claim ID then comes from the first message Claim.MD sent back.
     let claimmd_id: Option<String> = match &job {
-        Some((_, reference)) if reference.starts_with("claimmd-claim:") => {
+        Some((_, reference, _)) if reference.starts_with("claimmd-claim:") => {
             Some(reference.trim_start_matches("claimmd-claim:").to_string())
         }
-        Some(_) => sqlx::query_scalar("SELECT r.parse_summary->>'claimmd_id' FROM edi_remote_reports r JOIN edi_submissions s ON s.tenant_id=r.tenant_id AND s.id=r.native_id WHERE r.tenant_id=$1 AND s.claim_id=$2 AND r.native_kind='submission' AND r.format='claimmd_status' AND coalesce(r.parse_summary->>'claimmd_id','')<>'' ORDER BY r.received_at DESC,r.id DESC LIMIT 1")
-            .bind(a.tenant_id).bind(id).fetch_optional(&mut *tx).await?,
+        Some((route, _, submission)) => sqlx::query_scalar("SELECT r.parse_summary->>'claimmd_id' FROM edi_remote_reports r WHERE r.tenant_id=$1 AND r.native_id=$2 AND r.route_key=$3 AND r.native_kind='submission' AND r.format='claimmd_status' AND r.status='retrieved' AND r.metadata->>'source'='claimmd_response_api' AND coalesce(r.parse_summary->>'claimmd_id','')<>'' ORDER BY r.received_at DESC,r.id DESC LIMIT 1")
+            .bind(a.tenant_id).bind(submission).bind(route).fetch_optional(&mut *tx).await?,
         None => None,
     };
     tx.rollback().await?;
-    let (Some((key, _)), Some(claimmd_id)) = (job, claimmd_id) else {
+    let (Some((key, _, _)), Some(claimmd_id)) = (job, claimmd_id) else {
         return Err(Error::Invalid(
             "This claim has not been given a Claim.MD claim ID yet.",
         ));
@@ -1114,6 +1292,20 @@ pub async fn check_claimmd_status(
     let lease = Uuid::new_v4();
     let mut tx = pool.begin().await?;
     billing::tenant_lock(&mut tx, a).await?;
+    let original_connection: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM edi_connections WHERE tenant_id=$1 AND route_key=$2
+           AND adapter='claim_md' AND binding_hash=$3 AND NOT paused)",
+    )
+    .bind(a.tenant_id)
+    .bind(&key)
+    .bind(binding(r))
+    .fetch_one(&mut *tx)
+    .await?;
+    if !original_connection {
+        return Err(Error::Conflict(
+            "The original Claim.MD connection changed or is paused. Review the saved delivery.",
+        ));
+    }
     let leased = sqlx::query("UPDATE edi_connections SET lease_id=$3,lease_until=now()+interval '60 seconds' WHERE tenant_id=$1 AND route_key=$2 AND (lease_until IS NULL OR lease_until<now())").bind(a.tenant_id).bind(&key).bind(lease).execute(&mut *tx).await?.rows_affected();
     tx.commit().await?;
     if leased == 0 {

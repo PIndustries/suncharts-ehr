@@ -4072,8 +4072,14 @@ async fn original_correction_draft_rechecks_parent_before_generating_or_queueing
     let partner = f.ok("POST","/api/v1/billing/clearinghouses",json!({"request_id":Uuid::new_v4(),"content":{"name":"Synthetic transport","active":true,"sender_qualifier":"ZZ","sender_id":"SYN-SEND","receiver_qualifier":"ZZ","receiver_id":"SYN-RECV","application_sender":"SYN-SEND","application_receiver":"SYN-RECV","submitter_name":"Synthetic Clinic","submitter_id":"SYN-CLINIC","receiver_name":"Synthetic Receiver","receiver_identifier":"SYN-R","contact_name":"Synthetic Contact","contact_phone":"5125550101","usage":"T","guide_reference":"Synthetic contract"},"reason":"Synthetic partner"}),None).await;
     let generation = || json!({"request_id":Uuid::new_v4(),"partner_id":id(&partner),"partner_version":version(&partner),"details":details,"reason":"Synthetic request only"});
     let generate_path = format!("/api/v1/billing/claims/{child}/837p");
+    let request = generation();
     let file = f
-        .ok("POST", &generate_path, generation(), Some(version(&ready)))
+        .ok(
+            "POST",
+            &generate_path,
+            request.clone(),
+            Some(version(&ready)),
+        )
         .await;
 
     // A late payer reference arrives after the corrected original is prepared. Keep the old
@@ -4086,6 +4092,34 @@ async fn original_correction_draft_rechecks_parent_before_generating_or_queueing
     .execute(&f.db)
     .await
     .unwrap();
+    let submission_path = format!("/api/v1/billing/submissions/{}", id(&file));
+    let (status, response) = f
+        .call(
+            &f.owner,
+            "GET",
+            &format!("{submission_path}/file"),
+            Value::Null,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert!(
+        response.to_string().contains("previous claim"),
+        "{response}"
+    );
+    let detail = f.ok("GET", &submission_path, Value::Null, None).await;
+    assert_eq!(detail["payer_evidence_changed"], true);
+    assert_eq!(detail["submission"]["payload"], "");
+    let (status, response) = f
+        .call(
+            &f.owner,
+            "POST",
+            &generate_path,
+            request,
+            Some(version(&ready)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
     let (status, response) = f
         .call(
             &f.owner,
@@ -4120,6 +4154,10 @@ async fn original_correction_draft_rechecks_parent_before_generating_or_queueing
         Some("prior_claim_response_changed_before_original_resend")
     );
     tx.rollback().await.unwrap();
+    let recorded = f.ok("POST", &format!("{submission_path}/actions"),
+        json!({"action":"record_delivery","reference":"SYN-ALREADY-UPLOADED","event_date":"2026-10-27","claim_version":version(&ready),"reason":"Reviewed a receipt for an upload made before the payer response"}),
+        Some(version(&file))).await;
+    assert_eq!(recorded["status"], "delivered");
     assert_eq!(
         f.count("SELECT count(*) FROM edi_delivery_jobs WHERE tenant_id=$1")
             .await,

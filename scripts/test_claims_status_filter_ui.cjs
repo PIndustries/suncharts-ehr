@@ -51,9 +51,9 @@ function fixture({write=true,claimRows=claims,remittanceRows=remittances,history
   selectPatient:async (p,visit)=>{opened.push([p,visit]);ctx.selected=p;ctx.activeVisit={id:visit};},
   setEncounterSection:step=>opened.push([step]),
   run:action=>{ctx.pending=action();return ctx.pending.catch(()=>{});},
-  async api(path,method='GET'){
+  async api(path,method='GET',body,version){
    calls.push([path,method]);
-   if(routes.has(path))return await routes.get(path)();
+   if(routes.has(path))return await routes.get(path)(method,body,version);
    if(path===claimsBase)return {items:pageClaims.map(c=>({...c})),next_cursor:nextClaims};
    if(path===`${claimsBase}?after=${encodeURIComponent(nextClaims)}`)return {items:afterClaims.map(c=>({...c})),next_cursor:null};
    if(path===eraBase)return {items:[...pageEras],next_cursor:nextEras};
@@ -455,6 +455,57 @@ const waitFor=async test=>{
  lineage.refine('amount_max','100');hasIds(lineage,'claim',[90]);
  assert(lineage.calls.every(([,method])=>method==='GET'));
  console.log('PASS claim lineage across pages, independent secondary and unrelated claims, canceled fallback, and complete queue filters');
+
+ {
+ const originalJob={id:id(94),submission_id:id(95),status:'unknown',version:4,claim_md:true,route_key:'synthetic-claim-md'};
+ const recoveryClaim=claim(93,'ready',{version:2,claim_handoff:{outcome:'waiting',delivery_status:'unknown'}});
+ const receiptFlow=fixture({claimRows:[recoveryClaim]});
+ receiptFlow.ctx.ediBase='/api/v1/billing';
+ for(const file of ['delivery.js','claimmd-native.js'])vm.runInContext(fs.readFileSync(`web/${file}`,'utf8'),receiptFlow.ctx);
+ receiptFlow.ctx.loadClaimMdConnection=async()=>({connected:true});
+ receiptFlow.ctx.claimMdClaimLifecycle=()=>'';
+ receiptFlow.ctx.startClaimMdTracking=()=>{};
+ receiptFlow.ctx.claimScreenMarkup=(row,detail)=>`<section class="billing-account-detail" data-opened-claim="${row.id}">${receiptFlow.ctx.claimPrimaryActionMarkup(row,detail,{issues:[],inDrawer:true})}</section>`;
+ const detail=()=>({claim:recoveryClaim,tracking:{submissions:[{id:originalJob.submission_id,status:originalJob.status==='unknown'?'prepared':'delivered',delivery_job:originalJob}]}});
+ receiptFlow.routes.set(`${claimsBase}/${recoveryClaim.id}`,detail);
+ const jobPath=`/api/v1/billing/delivery/jobs/${originalJob.id}`;
+ receiptFlow.routes.set(jobPath,()=>({adapter:'claim_md',job:{...originalJob}}));
+ const checked=[];
+ receiptFlow.routes.set(`${jobPath}/claimmd-receipt/check`,(method,body)=>{
+  assert.equal(method,'POST');checked.push(body);
+  return {outcome:{111:'needs_review',222:'not_found',333:'matched'}[body.reference]};
+ });
+ const records=[];
+ receiptFlow.routes.set(`${jobPath}/actions`,(method,body,version)=>{
+  assert.equal(method,'POST');assert.equal(version,4);records.push(body);
+  originalJob.status='delivered';originalJob.receipt_reference='claimmd-file:333';
+  recoveryClaim.status='submitted';recoveryClaim.claim_handoff={outcome:'delivered',delivery_status:'delivered'};
+  throw new Error('Simulated loss of the response after recording');
+ });
+ await receiptFlow.ctx.showClaimsWorkspace();
+ assert.match(receiptFlow.$q('[data-claim-worklist] [data-claim-open]').textContent,/Check delivery/);
+ await receiptFlow.click(`[data-claim-worklist] [data-claim-open="${recoveryClaim.id}"]`);
+ const receiptForm=receiptFlow.$q('[data-claimmd-receipt-review]');
+ assert.ok(receiptForm.closest(`[data-opened-claim="${recoveryClaim.id}"]`));
+ const receiptInput=receiptForm.elements.reference,submit=receiptForm.querySelector('button[type="submit"]');
+ const enter=value=>{receiptInput.value=value;receiptInput.dispatchEvent(new receiptFlow.ctx.Event('input',{bubbles:true}));};
+ const submitReceipt=async()=>{receiptForm.dispatchEvent(new receiptFlow.ctx.Event('submit',{bubbles:true,cancelable:true}));await receiptFlow.ctx.pending;};
+ enter('111');await submitReceipt();assert.match(receiptForm.textContent,/could not be matched safely/);assert.equal(submit.textContent,'Check receipt');
+ enter('222');await submitReceipt();assert.equal(submit.disabled,true);assert.equal(receiptForm.querySelector('[data-receipt-manual]').hidden,false);assert.equal(records.length,0);
+ enter('333');
+ vm.runInContext('updateClaimStatusSurfaces(claimCurrent,claimContextSnapshot(),claimDetailCache(claimCurrent))',receiptFlow.ctx);
+ assert.ok(receiptForm.isConnected);assert.equal(receiptInput.value,'333');
+ await submitReceipt();assert.match(receiptForm.textContent,/Matched this receipt/);
+ assert.equal(records.length,0);await submitReceipt();
+ assert.deepEqual(checked.map(body=>body.reference),['111','222','333']);
+ assert.equal(records.length,1);assert.equal(records[0].reference,'333');assert.equal(records[0].action,'confirmed_received');
+ assert.equal(records[0].staff_verified_receipt,undefined);
+ assert.equal(receiptFlow.$q('[data-claimmd-receipt-review]'),null);
+ assert.ok(receiptFlow.$q(`[data-opened-claim="${recoveryClaim.id}"]`));
+ assert(!receiptFlow.paths().some(path=>path.endsWith('/837p')||path.endsWith('/delivery')));
+ console.log('PASS Check delivery matches the original Claim.MD receipt in the same claim drawer');
+ receiptFlow.dom.window.close();
+ }
 
  for(const item of [f,empty,actions,readOnly,visit,guided,canceled,coverage,slowCoverage,refresh,lineage])item.dom.window.close();
 })().catch(error=>{console.error(error);process.exitCode=1;});

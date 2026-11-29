@@ -1138,6 +1138,21 @@ function visitOpenSignedClaimDetails(button,intent={}){
    if(current())trackDelivery(8000);
   }
  };
+ const openDeliveryRecovery=async()=>{
+  if(typeof claimMdReceiptRecoveryAvailable!=='function'){await refreshDelivery();return;}
+  if(!claimMdReceiptRecoveryAvailable(deliveryAttempt))await refreshDelivery();
+  const button=overview.querySelector('[data-signed-claim-check-delivery]');
+  if(!current()||!button||button.disabled||!claimMdReceiptRecoveryAvailable(deliveryAttempt))return;
+  const host=document.createElement('div');
+  button.after(host);button.disabled=true;
+  const back=()=>{host.remove();button.hidden=false;button.focus({preventScroll:true});};
+  try{
+   const opened=await mountClaimMdReceiptReview(host,deliveryAttempt,{current,back,after:refreshDelivery});
+   if(opened&&current()&&button.isConnected)button.hidden=true;
+   else host.remove();
+  }catch(error){host.remove();if(current())showReviewError(visitClaimErrorText(error));}
+  finally{if(button.isConnected)button.disabled=false;}
+ };
  if(visitSignedClaimHasAttempt(deliveryAttempt)){
   renderDelivery(null,intent.kind==='delivery');
   if(deliveryAttempt.outcome==='queued'||deliveryAttempt.outcome==='delivered')setTimeout(()=>void refreshDelivery(),0);
@@ -1220,13 +1235,14 @@ function visitOpenSignedClaimDetails(button,intent={}){
   const action=event.target.closest('button');
   if(person!==selected||visit!==activeVisit?.id||identity!==me){event.preventDefault();event.stopPropagation();restore();dialog.close();dialog.remove();return;}
   if(action&&heldEditor.hasControl(action))return;
+  if(action?.closest('[data-claimmd-receipt-review]'))return;
   if(action?.hasAttribute('data-signed-claim-fix-held')){
    event.preventDefault();event.stopImmediatePropagation();
    void heldEditor.open({index:Number(action.dataset.signedClaimFixHeld),code:action.dataset.procedure});
    return;
   }
   if(action?.hasAttribute('data-signed-claim-check-delivery')){
-   event.preventDefault();event.stopImmediatePropagation();void refreshDelivery();return;
+   event.preventDefault();event.stopImmediatePropagation();void openDeliveryRecovery();return;
   }
   if(action?.hasAttribute('data-signed-claim-edit-ready')){
    event.preventDefault();event.stopImmediatePropagation();

@@ -85,6 +85,11 @@ pub(crate) struct Submission {
     pub(crate) version: i64,
     pub(crate) delivered_claim_version: Option<i64>,
 }
+
+fn prepared_file_is_current(file: &Submission, claim: &claims::Claim) -> bool {
+    file.status == "prepared" && claim.status == "ready" && claim.version == file.claim_version
+}
+
 #[derive(Deserialize)]
 struct Page {
     after: Option<Uuid>,
@@ -341,6 +346,10 @@ async fn generate_versioned(
     let hash = digest(&(id, &v))?;
     let mut tx = db(&s)?.begin().await?;
     billing::tenant_lock(&mut tx, &a).await?;
+    if !resume {
+        // The staff endpoint returns the transferable file even for a replay.
+        crate::delivery::ensure_claim_unreserved(&mut tx, &a, id).await?;
+    }
     let old: Option<(Uuid, String)> = sqlx::query_as(
         "SELECT id,creation_hash FROM edi_submissions WHERE tenant_id=$1 AND request_id=$2",
     )
@@ -354,7 +363,16 @@ async fn generate_versioned(
                 "837 generation request ID reused with changed evidence",
             ));
         }
-        return Ok(Json(submission(&mut tx, &a, sid).await?));
+        let mut file = submission(&mut tx, &a, sid).await?;
+        if !resume && file.status != "delivered" {
+            let claim = claims::claim_row(&mut tx, &a, id).await?;
+            if prepared_file_is_current(&file, &claim) {
+                claims::require_current_claim_send(&mut tx, &a, &claim).await?;
+            } else {
+                file.payload.clear();
+            }
+        }
+        return Ok(Json(file));
     }
     let c = claims::claim_row(&mut tx, &a, id).await?;
     crate::claim_cob::require_outbound(&c)?;
@@ -462,14 +480,28 @@ async fn detail(
 ) -> Result<Json<Value>> {
     a.staff()?;
     let mut tx = db(&s)?.begin().await?;
-    let v = submission(&mut tx, &a, id).await?;
+    billing::tenant_lock(&mut tx, &a).await?;
+    let mut v = submission(&mut tx, &a, id).await?;
     let c = claims::claim_row(&mut tx, &a, v.claim_id).await?;
+    let active_delivery_job_id = if v.status == "delivered" {
+        None
+    } else {
+        crate::delivery::active_claim_delivery(&mut tx, &a, v.claim_id).await?
+    };
+    let current_file = prepared_file_is_current(&v, &c);
+    let payer_evidence_changed =
+        current_file && claims::claim_send_block(&mut tx, &a, &c).await?.is_some();
+    if v.status != "delivered"
+        && (!current_file || active_delivery_job_id.is_some() || payer_evidence_changed)
+    {
+        v.payload.clear();
+    }
     let history:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(e)-'tenant_id' FROM edi_submission_events e WHERE tenant_id=$1 AND submission_id=$2 ORDER BY version DESC").bind(a.tenant_id).bind(id).fetch_all(&mut *tx).await?;
     let acks:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(e)-'tenant_id' FROM edi_acknowledgments e WHERE tenant_id=$1 AND submission_id=$2 ORDER BY created_at DESC,id").bind(a.tenant_id).bind(id).fetch_all(&mut *tx).await?;
     crate::postgres::audit(&mut tx, &a, "edi.submission_read", id).await?;
     tx.commit().await?;
     Ok(Json(
-        json!({"submission":v,"claim":c,"events":history,"acknowledgments":acks,"transport":transport(db(&s)?, a.tenant_id).await?.0,"network_sender_configured":transport(db(&s)?, a.tenant_id).await?.1}),
+        json!({"submission":v,"claim":c,"events":history,"acknowledgments":acks,"active_delivery_job_id":active_delivery_job_id,"payer_evidence_changed":payer_evidence_changed,"transport":transport(db(&s)?, a.tenant_id).await?.0,"network_sender_configured":transport(db(&s)?, a.tenant_id).await?.1}),
     ))
 }
 async fn download(
@@ -479,19 +511,21 @@ async fn download(
 ) -> Result<impl axum::response::IntoResponse> {
     a.staff()?;
     let mut tx = db(&s)?.begin().await?;
+    billing::tenant_lock(&mut tx, &a).await?;
     let v = submission(&mut tx, &a, id).await?;
-    crate::claim_cob::require_outbound(&claims::claim_row(&mut tx, &a, v.claim_id).await?)?;
+    let c = claims::claim_row(&mut tx, &a, v.claim_id).await?;
+    crate::claim_cob::require_outbound(&c)?;
     if v.status == "cancelled" {
         return Err(Error::Conflict("cancelled artifact cannot be downloaded"));
     }
     if v.status == "prepared" {
-        crate::delivery::ensure_unreserved(&mut tx, &a, id).await?;
-        let c = claims::claim_row(&mut tx, &a, v.claim_id).await?;
-        if c.status != "ready" || c.version != v.claim_version {
+        crate::delivery::ensure_claim_unreserved(&mut tx, &a, v.claim_id).await?;
+        if !prepared_file_is_current(&v, &c) {
             return Err(Error::Conflict(
                 "prepared artifact claim changed; cancel and reconcile before export",
             ));
         }
+        claims::require_current_claim_send(&mut tx, &a, &c).await?;
     }
     crate::postgres::audit(&mut tx, &a, "edi.file_export", id).await?;
     tx.commit().await?;
@@ -527,7 +561,11 @@ async fn action(
             "submission changed; reload before recording evidence",
         ));
     }
-    crate::delivery::ensure_unreserved(&mut tx, &a, out.id).await?;
+    if out.status == "prepared" {
+        crate::delivery::ensure_claim_unreserved(&mut tx, &a, out.claim_id).await?;
+    } else {
+        crate::delivery::ensure_unreserved(&mut tx, &a, out.id).await?;
+    }
     let mut c = claims::claim_row(&mut tx, &a, out.claim_id).await?;
     if v.action != "cancel" {
         crate::claim_cob::require_outbound(&c)?;
@@ -576,7 +614,10 @@ async fn action(
             ))
         }
     }
-    let result = event(&mut tx, &a, id, &v.reason, json!(v)).await?;
+    let mut result = event(&mut tx, &a, id, &v.reason, json!(v)).await?;
+    if result.status == "cancelled" {
+        result.payload.clear();
+    }
     tx.commit().await?;
     Ok(Json(result))
 }

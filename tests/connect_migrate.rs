@@ -5523,19 +5523,24 @@ async fn edi_cancellation_controls_and_technical_rejection_keep_retry_history() 
             .0,
         428
     );
-    assert_eq!(
-        schedule_call(
-            &r,
-            &a,
-            "POST",
-            &format!("{sp}/actions"),
-            json!({"action":"cancel","reason":"Correct profile before handoff"}),
-            Some(1)
-        )
-        .await
-        .0,
-        200
-    );
+    let (status, cancelled) = schedule_call(
+        &r,
+        &a,
+        "POST",
+        &format!("{sp}/actions"),
+        json!({"action":"cancel","reason":"Correct profile before handoff"}),
+        Some(1),
+    )
+    .await;
+    assert_eq!(status, 200, "{cancelled}");
+    assert_eq!(cancelled["payload"], "");
+    let (status, detail) = schedule_call(&r, &a, "GET", &sp, Value::Null, None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["submission"]["payload"], "");
+    let (status, replay) = schedule_call(&r, &a, "POST", &path, request.clone(), Some(2)).await;
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["id"], first["id"]);
+    assert_eq!(replay["payload"], "");
     assert_eq!(
         schedule_call(&r, &a, "GET", &format!("{sp}/file"), Value::Null, None)
             .await
@@ -5767,6 +5772,16 @@ async fn ambiguous_delivery_requires_receipt_reconciliation_and_expired_lease_ne
     use suncharts_engine::delivery::{Config, Route};
     let (r, db, a, _) = setup().await;
     let (c, p, out) = automated_fixture(&r, &a).await;
+    let cp = format!("/api/v1/billing/claims/{}", c["id"].as_str().unwrap());
+    let sp = format!(
+        "/api/v1/billing/submissions/{}",
+        out["id"].as_str().unwrap()
+    );
+    let (_, before) = schedule_call(&r, &a, "GET", &sp, Value::Null, None).await;
+    assert!(before["submission"]["payload"]
+        .as_str()
+        .unwrap()
+        .starts_with("ISA"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/claims", listener.local_addr().unwrap());
     let gateway = Router::new().route(
@@ -5806,6 +5821,15 @@ async fn ambiguous_delivery_requires_receipt_reconciliation_and_expired_lease_ne
     );
     let (_, j) = schedule_call(&r, &a, "GET", &jp, Value::Null, None).await;
     assert_eq!(j["job"]["status"], "unknown");
+    let (status, _) = schedule_call(&r, &a, "GET", &format!("{sp}/file"), Value::Null, None).await;
+    assert_eq!(
+        status, 409,
+        "The file cannot be exported while delivery is unresolved"
+    );
+    let (status, detail) = schedule_call(&r, &a, "GET", &sp, Value::Null, None).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["active_delivery_job_id"], j["job"]["id"]);
+    assert_eq!(detail["submission"]["payload"], "");
     assert!(!suncharts_engine::delivery::process_one(&db, &config)
         .await
         .unwrap());
@@ -5833,9 +5857,14 @@ async fn ambiguous_delivery_requires_receipt_reconciliation_and_expired_lease_ne
     let(s,j)=schedule_call(&r,&a,"POST",&format!("{jp}/actions"),json!({"action":"confirmed_received","reference":"SYN-VERIFIED-RECEIPT","reason":"Independently checked synthetic gateway receipt"}),Some(4)).await;
     assert_eq!(s, 200, "{j}");
     assert_eq!(j["status"], "delivered");
-    let cp = format!("/api/v1/billing/claims/{}", c["id"].as_str().unwrap());
     let (_, claim) = schedule_call(&r, &a, "GET", &cp, Value::Null, None).await;
     assert_eq!(claim["claim"]["status"], "submitted");
+    let (_, archived) = schedule_call(&r, &a, "GET", &sp, Value::Null, None).await;
+    assert!(archived["active_delivery_job_id"].is_null());
+    assert_eq!(
+        archived["submission"]["payload"],
+        before["submission"]["payload"]
+    );
     server.abort();
 }
 
@@ -6526,6 +6555,248 @@ async fn claimmd_payments(db: &PgPool, a: &Actor) -> i64 {
         .fetch_one(db)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn claimmd_ambiguous_receipt_uses_exact_saved_evidence_or_staff_verification() {
+    for (kind, provider_id, check_saved_first) in
+        [("claim", "902000001", true), ("file", "000123456", false)]
+    {
+        let (r, db, a, _) = setup().await;
+        let (claim, partner, submission) = automated_fixture(&r, &a).await;
+        let mut matching = claimmd_status_claim(
+            &claim["control_number"],
+            2,
+            "A",
+            "SYNPAYER",
+            "PAYER-VERIFIED",
+        );
+        matching["fileid"] = json!("123456");
+        let mut mismatch =
+            claimmd_status_claim(&json!("WRONG-CONTROL"), 1, "A", "SYNPAYER", "PAYER-OTHER");
+        mismatch["fileid"] = json!("123457");
+        mismatch["claimmd_id"] = json!("902000002");
+        let (config, server, _) = claimmd_feed(
+            &a,
+            &partner,
+            ClaimMdFeed {
+                receipt: json!({"claim":[{"pcn":"UNKNOWN-UPLOAD","bill_npi":"1234567893"}]}),
+                pages: [("0".into(), claimmd_page(vec![mismatch, matching]))].into(),
+                empty: json!({}),
+            },
+        )
+        .await;
+        let ledger = claimmd_ledger(&db, &a, &claim).await;
+        let job = queue_provider(&r, &a, &submission).await;
+        let job_id = job["id"].as_str().unwrap();
+        let job_path = format!("/api/v1/billing/delivery/jobs/{job_id}");
+        let check_path = format!("{job_path}/claimmd-receipt/check");
+        let action_path = format!("{job_path}/actions");
+        assert!(suncharts_engine::delivery::process_one(&db, &config)
+            .await
+            .unwrap());
+        let (_, unknown) = schedule_call(&r, &a, "GET", &job_path, Value::Null, None).await;
+        assert_eq!(unknown["adapter"], "claim_md");
+        assert_eq!(unknown["job"]["status"], "unknown");
+        assert_eq!(unknown["job"]["attempts"], 1);
+        let version = unknown["job"]["version"].as_i64();
+        let input = json!({"claimmd_receipt_kind":kind,"reference":provider_id});
+        let decision = |id, verified| json!({"action":"confirmed_received","claimmd_receipt_kind":kind,"reference":id,"staff_verified_receipt":verified,"reason":"Synthetic receipt reconciliation"});
+        if check_saved_first {
+            let mut replacement = config.clone();
+            replacement.routes[0].key = "replacement-account".into();
+            assert!(suncharts_engine::retrieval::poll_one(&db, &replacement)
+                .await
+                .unwrap());
+            let (status, result) =
+                schedule_call(&r, &a, "POST", &check_path, input.clone(), None).await;
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(result["outcome"], "not_found");
+            let pause = |paused| {
+                sqlx::query("UPDATE edi_connections SET paused=$2 WHERE tenant_id=$1 AND route_key='provider-test'")
+                .bind(a.tenant_id).bind(paused).execute(&db)
+            };
+            pause(true).await.unwrap();
+            let (status, result) =
+                schedule_call(&r, &a, "POST", &check_path, input.clone(), None).await;
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(result["outcome"], "needs_review");
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &action_path,
+                decision(provider_id, true),
+                version,
+            )
+            .await;
+            assert_eq!(status, 409, "{result}");
+            pause(false).await.unwrap();
+            assert!(suncharts_engine::retrieval::poll_one(&db, &config)
+                .await
+                .unwrap());
+            let wrong_id = "000902000002";
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &check_path,
+                json!({"claimmd_receipt_kind":kind,"reference":wrong_id}),
+                None,
+            )
+            .await;
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(result["outcome"], "needs_review");
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &action_path,
+                decision(wrong_id, true),
+                version,
+            )
+            .await;
+            assert_eq!(status, 409, "{result}");
+            pause(true).await.unwrap();
+        } else {
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &action_path,
+                decision(provider_id, false),
+                version,
+            )
+            .await;
+            assert_eq!(status, 409, "{result}");
+        }
+        let (status, result) =
+            schedule_call(&r, &a, "POST", &check_path, input.clone(), None).await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(
+            result["outcome"],
+            if check_saved_first {
+                "matched"
+            } else {
+                "not_found"
+            }
+        );
+        let mut other = a.clone();
+        other.tenant_id = Uuid::new_v4();
+        let (status, result) = schedule_call(&r, &other, "POST", &check_path, input, None).await;
+        assert_eq!(status, 404, "{result}");
+        let (_, still_unknown) = schedule_call(&r, &a, "GET", &job_path, Value::Null, None).await;
+        assert_eq!(
+            still_unknown["job"], unknown["job"],
+            "Checking evidence leaves the job untouched"
+        );
+        let (status, confirmed) = schedule_call(
+            &r,
+            &a,
+            "POST",
+            &action_path,
+            decision(provider_id, !check_saved_first),
+            version,
+        )
+        .await;
+        assert_eq!(status, 200, "{confirmed}");
+        assert_eq!(confirmed["id"], job["id"]);
+        assert_eq!(confirmed["submission_id"], submission["id"]);
+        assert_eq!(confirmed["status"], "delivered");
+        assert_eq!(confirmed["attempts"], 1);
+        assert_eq!(
+            confirmed["receipt_reference"],
+            format!("claimmd-{kind}:{provider_id}")
+        );
+        if !check_saved_first {
+            // The first job now owns the file ID. A second claim on the same
+            // route must not use it, even before the feed supplies any report.
+            let (_, _, _, second) = claim_fixture_with_payer(
+                &r,
+                &a,
+                true,
+                1,
+                claim["snapshot"]["account"]["coverage_snapshot"]["payer"].clone(),
+                claim_content(),
+            )
+            .await;
+            let second_path = format!("/api/v1/billing/claims/{}", second["id"].as_str().unwrap());
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &format!("{second_path}/actions"),
+                json!({"action":"ready","reason":"Review another synthetic claim"}),
+                Some(1),
+            )
+            .await;
+            assert_eq!(status, 200, "{result}");
+            let (status, second_file) = schedule_call(&r, &a, "POST", &format!("{second_path}/837p"),
+                json!({"request_id":Uuid::new_v4(),"partner_id":partner["id"],"partner_version":1,"details":edi_details(),"reason":"Review another synthetic file"}), Some(2)).await;
+            assert_eq!(status, 200, "{second_file}");
+            let second_job = queue_provider(&r, &a, &second_file).await;
+            assert!(suncharts_engine::delivery::process_one(&db, &config)
+                .await
+                .unwrap());
+            let second_job_path = format!(
+                "/api/v1/billing/delivery/jobs/{}",
+                second_job["id"].as_str().unwrap()
+            );
+            let (_, second_unknown) =
+                schedule_call(&r, &a, "GET", &second_job_path, Value::Null, None).await;
+            assert_eq!(second_unknown["job"]["status"], "unknown");
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &format!("{second_job_path}/claimmd-receipt/check"),
+                json!({"claimmd_receipt_kind":kind,"reference":format!("000{provider_id}")}),
+                None,
+            )
+            .await;
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(result["outcome"], "needs_review");
+            let (status, result) = schedule_call(
+                &r,
+                &a,
+                "POST",
+                &format!("{second_job_path}/actions"),
+                decision(provider_id, true),
+                second_unknown["job"]["version"].as_i64(),
+            )
+            .await;
+            assert_eq!(status, 409, "{result}");
+            assert_eq!(
+                claimmd_outcome(&r, &a, &claim).await["claim_status"],
+                "submitted"
+            );
+            assert!(suncharts_engine::retrieval::poll_one(&db, &config)
+                .await
+                .unwrap());
+            assert_eq!(
+                claimmd_outcome(&r, &a, &second).await["claim_status"],
+                "ready"
+            );
+        }
+        let outcome = claimmd_outcome(&r, &a, &claim).await;
+        assert_eq!(outcome["claim_status"], "accepted");
+        assert_eq!(outcome["payer_control_number"], "PAYER-VERIFIED");
+        assert_eq!(claimmd_ledger(&db, &a, &claim).await, ledger);
+        assert!(!suncharts_engine::delivery::process_one(&db, &config)
+            .await
+            .unwrap());
+        let (status, result) = schedule_call(
+            &r,
+            &a,
+            "POST",
+            &action_path,
+            decision(provider_id, true),
+            version,
+        )
+        .await;
+        assert_eq!(status, 409, "{result}");
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -9492,7 +9763,42 @@ async fn provider_settlements_recoupment_cases_and_reversals_never_allocate_pati
 #[tokio::test]
 async fn clp22_exact_original_recovery_posts_and_unwinds_without_double_recoupment() {
     let (r, db, a, _) = setup().await;
-    let (_p, payer, c, original) = posted_era_fixture(&r, &a).await;
+    let (p, payer, c, original) = posted_era_fixture(&r, &a).await;
+    let patient = p["id"].as_str().unwrap();
+    let account = c["account_id"].as_str().unwrap();
+    let summary_path =
+        format!("/api/v1/patients/{patient}/billing/visit-summary?account_id={account}");
+    let read_summary = || async {
+        let (status, summary) =
+            schedule_call(&r, &a, "GET", &summary_path, Value::Null, None).await;
+        assert_eq!(status, 200, "{summary}");
+        summary
+    };
+    let appointment = read_summary().await["visit"]["appointment_id"].clone();
+    let (status, receipt) = schedule_call(
+        &r,
+        &a,
+        "POST",
+        &format!("/api/v1/patients/{patient}/billing/copays"),
+        json!({
+            "request_id":Uuid::new_v4(),"appointment_id":appointment,"coverage_id":null,
+            "amount_cents":1000,"method":"cash","reference":"","occurred_on":"2026-10-01",
+            "reason":"Synthetic patient receipt independent of the payer recovery","received_confirmed":true
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["allocated_cents"], 1000);
+    let assert_totals = |summary: &Value, paid: i64, adjusted: i64, balance: i64| {
+        assert_eq!(summary["insurance"]["paid_cents"], paid);
+        assert_eq!(summary["insurance"]["adjusted_cents"], adjusted);
+        assert_eq!(summary["patient"]["received_cents"], 1000);
+        assert_eq!(summary["patient"]["receipts_applied_cents"], 1000);
+        assert_eq!(summary["balance_cents"], balance);
+    };
+    let original_summary = read_summary().await;
+    assert_totals(&original_summary, 8000, 2550, 1000);
     let mut doc = era_document(&c);
     doc["trace"] = json!("SYN-REVERSAL-22");
     doc["total_paid_cents"] = json!(0);
@@ -9513,7 +9819,11 @@ async fn clp22_exact_original_recovery_posts_and_unwinds_without_double_recoupme
     let ep = format!("/api/v1/billing/remittances/{}", e["id"].as_str().unwrap());
     let(s,v)=schedule_call(&r,&a,"PUT",&format!("{ep}/provider-adjustments"),json!({"decisions":[{"index":0,"category":"overpayment_offset","original_remittance_id":original["id"]}],"reason":"Verified negative WO offsets reversal; not a new patient recoupment"}),Some(1)).await;
     assert_eq!(s, 200, "{v}");
-    let mut m = json!({"row_index":0,"claim_id":c["id"],"claim_version":c["version"],"account_version":3,"writeoff_adjustments":[],"reverses_remittance_id":original["id"],"reverses_row_index":0});
+    let mut m = json!({
+        "row_index":0,"claim_id":c["id"],"claim_version":c["version"],
+        "account_version":original_summary["account"]["version"],"writeoff_adjustments":[],
+        "reverses_remittance_id":original["id"],"reverses_row_index":0
+    });
     let mut bad = m.clone();
     bad["reverses_row_index"] = json!(1);
     assert_eq!(
@@ -9559,7 +9869,7 @@ async fn clp22_exact_original_recovery_posts_and_unwinds_without_double_recoupme
             .fetch_one(&db)
             .await
             .unwrap(),
-        -10550
+        -11550
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM era_claim_recoveries")
@@ -9589,12 +9899,13 @@ async fn clp22_exact_original_recovery_posts_and_unwinds_without_double_recoupme
     )
     .await;
     assert_eq!(s, 200, "{v}");
+    assert_totals(&read_summary().await, 0, 0, 11550);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT sum(effect_cents)::bigint FROM billing_entries")
             .fetch_one(&db)
             .await
             .unwrap(),
-        0
+        -1000
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM era_recoupment_cases")
@@ -9630,12 +9941,13 @@ async fn clp22_exact_original_recovery_posts_and_unwinds_without_double_recoupme
     )
     .await;
     assert_eq!(s, 200, "{v}");
+    assert_totals(&read_summary().await, 8000, 2550, 1000);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT sum(effect_cents)::bigint FROM billing_entries")
             .fetch_one(&db)
             .await
             .unwrap(),
-        -10550
+        -11550
     );
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT status FROM ehr_claims")
@@ -11266,6 +11578,17 @@ async fn check_with_claimmd_now_stores_new_messages_once_applies_them_and_keeps_
         .unwrap();
     let before = cursor(db.clone(), a.tenant_id).await;
     let claim_id: Uuid = c["id"].as_str().unwrap().parse().unwrap();
+
+    let mut replacement = config.clone();
+    replacement.routes[0].credential_env = Some("ENGINE_CLEARINGHOUSE_TOKEN_REPLACEMENT".into());
+    let blocked =
+        suncharts_engine::retrieval::check_claimmd_status(&db, &a, claim_id, &replacement)
+            .await
+            .unwrap_err();
+    assert!(blocked
+        .to_string()
+        .contains("original Claim.MD connection changed"));
+    assert_eq!(forms.lock().unwrap().len(), 0);
 
     let first = suncharts_engine::retrieval::check_claimmd_status(&db, &a, claim_id, &config)
         .await

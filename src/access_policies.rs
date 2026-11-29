@@ -302,6 +302,9 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         Method::PUT | Method::PATCH => Some(Action::Edit),
         Method::DELETE => Some(Action::Delete),
         Method::POST => {
+            if path == "/api/v1/billing/delivery/jobs/{}/claimmd-receipt/check" {
+                return Some(Action::View);
+            }
             if path.starts_with("/api/v1/billing/claims/") && path.ends_with("/claimmd-correction")
             {
                 return Some(Action::Edit);

@@ -142,10 +142,12 @@ function claimMdPublishSubmissionStatus(form,evidence,current){
    detail?.claim?.status==='adjudicated'?'Payer response recorded':
    detail?.claim?.status==='rejected'||detail?.claimmd_position?.needs_correction?'Review the response in claim activity':'Waiting for payer response';
   const message=progress?.next||(received?'Waiting for payer acceptance.':attempt.outcome==='queued'?'SunCharts is checking for the clearinghouse receipt.':'Check this attempt for a saved receipt.');
+  const reconcile=typeof claimMdReceiptRecoveryAvailable==='function'&&claimMdReceiptRecoveryAvailable(attempt);
   const facts=received?`<dl class="signed-claim-stage-facts"><div><dt>Clearinghouse receipt</dt><dd>${esc(attempt.receipt_reference)}</dd></div>${!progress?`<div><dt>Payer status</dt><dd>${esc(payer)}</dd></div>`:''}</dl>`:
+   reconcile?`<button type="button" class="primary" data-claim-open="${esc(claim.id)}" data-claim-intent="delivery">Check delivery</button>`:
    !progress||['delivery_unconfirmed','delivery_blocked','queued'].includes(progress.key)?'<button type="button" class="primary" data-claimmd-attempt-check>Check delivery</button>':'';
   form.innerHTML=`<h3>${esc(title)}</h3><p role="status">${esc(message)}</p>${facts}
-   <button type="button" data-claim-review-return="${esc(claim.id)}">View claim activity</button>`;
+   ${reconcile?'':`<button type="button" data-claim-review-return="${esc(claim.id)}">View claim activity</button>`}`;
   form.querySelector('[data-claimmd-attempt-check]')?.addEventListener('click',()=>void read());
  };
  const read=async()=>{
