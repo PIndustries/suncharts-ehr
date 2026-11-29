@@ -13,9 +13,16 @@ const groupLabels=['Care tools','Patient chart','Billing','History & records'];
 const chartGroup=label=>chartNav+' [data-chart-sidebar-group="'+label+'"]';
 const groupToggle=label=>chartGroup(label)+' [data-chart-group-toggle]';
 const flyout='[data-chart-group-flyout][open]';
+const sidebar='#chart [data-chart-sidebar-toggle]';
 
+async function verifyDefaultGroups(page){
+  await page.waitForSelector(sidebar+'[aria-expanded=true]',{visible:true});
+  const open=await page.$$eval(chartNav+' [data-chart-group-toggle][aria-expanded=true]',buttons=>buttons.map(button=>button.getAttribute('aria-label')));
+  assert.deepEqual(open,['Care tools','Patient chart']);
+}
 async function verifyCollapsedGroups(page, hasEncounter){
   await page.waitForSelector(chartNav+'[data-sidebar-collapsed=true]',{visible:true});
+  await page.waitForFunction(()=>parseFloat(getComputedStyle(document.querySelector('#chart')).paddingInlineStart)===52);
   const buttons=await page.$$eval(chartNav+' [data-chart-sidebar-group]',groups=>groups.map(group=>{
     const toggle=group.querySelector('[data-chart-group-toggle]');
     const rect=toggle.getBoundingClientRect();
@@ -49,6 +56,9 @@ async function keyboardFlyout(page, label, destination){
 async function checkRecordRail(page, viewport){
   await page.waitForSelector('#patient-identity-panel:not([hidden])',{visible:true});
   await page.waitForFunction(mrn=>document.querySelector('#patient-identity-panel')?.textContent.includes(mrn),{},patient.mrn);
+  await verifyDefaultGroups(page);
+  if(viewport.hasTouch)await page.tap(sidebar);
+  else await page.locator(sidebar).click();
   await verifyCollapsedGroups(page,false);
   // Touch and mouse must reach the same destinations on an independently opened record.
   const billing=groupToggle('Billing'),insurance='[data-chart-section="insurance"]';
@@ -159,15 +169,17 @@ async function check(browser,viewport,role,entry='encounter'){
    await page.keyboard.press('Escape');
    await page.waitForSelector('#frame-user-panel',{hidden:true});
    const compactNav=await page.$eval('#frame-chart-select',el=>el.checkVisibility());
-   assert.equal(compactNav,viewport.width<=820,'At tablet and phone widths the selector leaves room for the visit');
+   assert.equal(compactNav,viewport.width<=900,'At tablet and phone widths the selector leaves room for the visit');
    if(compactNav){
+    assert.equal(await page.$eval(sidebar,el=>el.checkVisibility()),false);
     assert.equal(await page.$eval('#frame-chart-select',el=>el.selectedOptions[0].textContent),'Current encounter');
     assert.match(await page.$eval('#frame-chart-select',el=>el.textContent),/Encounter history/);
     await page.select('#frame-chart-select','profile');
    }else{
     const nav='.frame-chart-navigation .frame-chart-items';
     assert.equal(await page.$eval(nav+' [aria-pressed=true]',el=>el.getAttribute('aria-label')),'Current encounter');
-    const sidebar='#chart [data-chart-sidebar-toggle]';
+    await verifyDefaultGroups(page);
+    await page.locator(sidebar).click();
     await verifyCollapsedGroups(page,true);
     await page.hover(groupToggle('Care tools'));
     await visibleFlyout(page,'[data-chart-section="orders"]');
@@ -185,8 +197,12 @@ async function check(browser,viewport,role,entry='encounter'){
     await page.locator(flyout+' [data-chart-section="profile"]').click();
     await page.waitForFunction(()=>chartSection==='profile');
     await page.waitForSelector(flyout,{hidden:true});
+    await verifyDefaultGroups(page);
     await page.locator(nav+' [data-chart-section="visits"][aria-label="Current encounter"]').click();
     await page.waitForFunction(()=>chartSection==='visits');
+    await page.mouse.move(viewport.width-20,viewport.height-20);
+    await page.waitForSelector(flyout,{hidden:true});
+    await verifyCollapsedGroups(page,true);
     await page.locator(sidebar).click();
     await page.waitForFunction(()=>parseFloat(getComputedStyle(document.querySelector('#chart')).paddingInlineStart)>=219);
     const collapse=await page.$eval('#chart',n=>parseFloat(getComputedStyle(n).paddingInlineStart));
@@ -194,6 +210,8 @@ async function check(browser,viewport,role,entry='encounter'){
     if(await page.$eval(careTools,button=>button.getAttribute('aria-expanded')==='false'))await page.locator(careTools).click();
     await page.locator(nav+' [data-chart-section="referrals"]').click();
     await page.waitForFunction(()=>chartSection==='referrals');
+    await page.waitForSelector(sidebar+'[aria-expanded=true]',{visible:true});
+    await page.locator(sidebar).click();
     await verifyCollapsedGroups(page,true);
     assert.equal(await page.$eval(nav+' [aria-pressed=true]',button=>button.getAttribute('aria-label')),'Referrals');
     await page.locator(nav+' [data-chart-section="visits"][aria-label="Current encounter"]').click();

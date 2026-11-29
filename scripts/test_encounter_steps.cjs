@@ -53,7 +53,7 @@ const visible=f=>{for(const node of f.page.querySelectorAll('[data-encounter-ste
 for(const options of [{},{selfPay:true},{signed:true},{signed:true,sent:true},{signed:true,selfPay:true},{signed:true,selfPay:true,paid:true},{signed:true,paid:true},{signed:true,paid:true,closed:true}]){
  const f=fixture(options),w=f.w,frame=w.document.querySelector('.frame-content');
  visible(f);
- assert.deepEqual([...f.page.querySelectorAll('[data-encounter-label] > span:first-child')].map(n=>n.textContent),['Rooming & vitals','Note','Payment']);
+ assert.deepEqual([...f.page.querySelectorAll('[data-encounter-label] > span:first-child')].map(n=>n.textContent),options.selfPay?['Rooming & vitals','Note','Payment']:['Rooming & vitals','Note','Insurance claim','Payment']);
  assert.deepEqual([...f.page.querySelectorAll('[data-encounter-step-open]')].map(chip=>chip.textContent.replace(/^✓ /,'')),options.selfPay?['Visit','Codes','Payment']:['Visit','Codes','Claim','Payment']);
  assert.equal(f.page.querySelector('[data-step-claim]'),null);
  assert.equal(f.page.querySelector('[data-encounter-claim-status]').hidden,Boolean(options.selfPay));
@@ -285,12 +285,12 @@ for(const options of [{},{selfPay:true},{signed:true},{signed:true,sent:true},{s
  const f=fixture(),s=f.w.encounterRevenueState.data.summary;
  s.patient.copay_due_cents=2500;
  f.sync();
- const quick=f.page.querySelector('[data-encounter-early-payment]');
+ const quick=f.page.querySelector('[data-step-payment] [data-visit-collect]');
  assert.equal(quick.textContent,'Take $25.00 copay');
  assert.equal(f.page.querySelector('[data-encounter-next]').textContent,'Sign note');
  f.w.workspace.appointments=[];
  f.sync();
- assert(quick.hidden,'Do not open a collection window for an unlinked visit');
+ assert(!f.page.querySelector('[data-step-payment] [data-visit-collect]'),'Do not open a collection window for an unlinked visit');
  assert.match(f.page.querySelector('[data-step-payment]').textContent,/requires an active appointment/);
  s.patient.copay_due_cents=0;
  s.receipts=[{id:'synthetic-receipt',amount_cents:2500,refunded_cents:0,test:true}];
@@ -306,13 +306,18 @@ for(const options of [{},{selfPay:true},{signed:true},{signed:true,sent:true},{s
  const f=fixture({signed:true}),w=f.w;
  w.$('visit-billing-review').insertAdjacentHTML('beforeend','<div id="claim-screen-footer"><div class="actions"><button data-open-signed-claim-details>Review &amp; send</button></div></div>');
  f.sync();
- assert.equal(f.page.querySelector('[data-encounter-next]').textContent,'Review & send');
- const payment=f.page.querySelector('[data-encounter-early-payment]');
- assert.equal(payment.hidden,false,'the posted patient amount remains actionable while the claim needs review');
- assert.equal(payment.textContent,'Take $25.00 payment');
+ const review=f.page.querySelector('[data-encounter-next]');
+ const codes=f.page.querySelector('[data-encounter-codes-summary]');
+ const payment=f.page.querySelector('[data-step-payment] [data-visit-collect]');
+ const before=(earlier,later)=>Boolean(earlier.compareDocumentPosition(later)&w.Node.DOCUMENT_POSITION_FOLLOWING);
+ assert.equal(review.textContent,'Review & send');
+ assert(review.closest('[data-encounter-claim-status]'),'review uses the original control in the claim section');
+ assert(before(w.$('note-form'),codes)&&before(codes,review)&&before(review,payment),'staff proceed down the page from note and codes to claim and payment');
+ assert.equal(f.page.querySelectorAll('[data-encounter-next]').length,1);
+ assert.equal(payment.textContent,'Take payment');
  w.encounterRevenueState.data.summary.patient.owes_now_cents=0;
  f.sync();
- assert.equal(payment.hidden,true);
+ assert.equal(f.page.querySelector('[data-step-payment] [data-visit-collect]'),null);
  f.dom.window.close();
 }
 for(const selfPay of [false,true]){

@@ -53,6 +53,8 @@ assert.equal(marker('orders').querySelector('.is-danger').textContent,'1','only 
 assert.equal(marker('billing').textContent,'$123.45');assert(marker('insurance').querySelector('.frame-nav-dot'));
 const groupNames=['Care tools','Patient chart','Billing','History & records'];
 assert.deepEqual([...w.document.querySelectorAll('[data-chart-group-toggle]')].map(button=>button.getAttribute('aria-label')),groupNames);
+assert.equal(w.document.querySelector('[data-chart-sidebar-toggle]').getAttribute('aria-label'),'Collapse sidebar');
+assert.deepEqual([...w.document.querySelectorAll('[data-chart-group-toggle][aria-expanded="true"]')].map(button=>button.getAttribute('aria-label')),['Care tools','Patient chart']);
 assert(w.document.querySelector('[data-chart-sidebar-group="Patient chart"] [data-chart-section="profile"]'));
 assert.equal(w.document.querySelector('[data-encounter-history]').closest('[data-chart-sidebar-group]').dataset.chartSidebarGroup,'History & records');
 evaluate('applyChartSection()');
@@ -98,11 +100,13 @@ async function navigate(slug){w.history.replaceState(null,'',`#/patients/${patie
  const current=scoped.querySelector('[data-chart-section="visits"]');
  assert.equal(current.textContent,'Current encounter');assert(!current.hasAttribute('data-encounter-history'));
  assert.deepEqual([...scoped.querySelectorAll('optgroup')].map(group=>group.label),['Care tools','Patient chart','Billing','History & records']);
+ assert.equal(scoped.dataset.sidebarCollapsed,'false');
+ assert.deepEqual([...scoped.querySelectorAll('[data-chart-group-toggle][aria-expanded="true"]')].map(button=>button.getAttribute('aria-label')),['Care tools','Patient chart']);
  await navigate('encounters');assertSelection('encounters');
  const group=name=>[...scoped.querySelectorAll("[data-chart-sidebar-group]")].find(node=>node.dataset.chartSidebarGroup===name);
  const isOpen=name=>group(name).dataset.sidebarGroupOpen;
  assert.equal(isOpen('History & records'),'true','entering encounter history reveals its group');
- evaluate("chartSidebarGroups('Care tools',false);chartSidebarGroups('Billing',true);chartSidebarCollapsed(true)");
+ evaluate("chartSidebarGroups('Care tools',false);chartSidebarGroups('Patient chart',false);chartSidebarGroups('Billing',true);chartSidebarCollapsed(true);chartSidebarGroups.session=null;chartSidebarCollapsed.session=null");
  const preferences=evaluate(`chartNavigation(${JSON.stringify(keys.map(k=>[k,k]))})`);
  const menu=new JSDOM(preferences).window.document;
  assert.equal(menu.querySelector('[data-chart-sidebar-toggle]').getAttribute('aria-label'),'Expand sidebar');
@@ -110,9 +114,12 @@ async function navigate(slug){w.history.replaceState(null,'',`#/patients/${patie
  assert.equal(menu.querySelector('[data-chart-sidebar-group="Billing"] [data-chart-group-toggle]').getAttribute('aria-expanded'),'false');
  assert.equal(menu.querySelector('[data-chart-sidebar-group="Billing"]').dataset.sidebarGroupOpen,'true');
  assert(menu.querySelector('[data-chart-sidebar-group="Billing"] [data-chart-group-flyout]'));
+ assert.deepEqual(JSON.parse(evaluate('JSON.stringify(chartSidebarGroups())')),['Billing'],'explicit group choices survive a reload');
+ assert.equal(evaluate("chartSection='visits';chartSidebarCollapsed()"),false,'collapsing the record leaves the encounter preference independent');
+ evaluate("chartSection='encounters'");
  evaluate("me={...me,user_id:'another-staff'}");
- assert.equal(evaluate("chartSidebarCollapsed()"),true,'staff without a preference start with the icon rail');
- assert.deepEqual(JSON.parse(evaluate('JSON.stringify(chartSidebarGroups())')),['Care tools']);
+ assert.equal(evaluate("chartSidebarCollapsed()"),false,'staff without a preference start expanded');
+ assert.deepEqual(JSON.parse(evaluate('JSON.stringify(chartSidebarGroups())')),['Care tools','Patient chart']);
  evaluate("chartSidebarCollapsed(false);me={...me,user_id:'synthetic-staff'}");
  assert.equal(evaluate("chartSidebarCollapsed()"),true);
  assert(w.document.getElementById('record-context').hidden,'the rail already has a return to the visit');

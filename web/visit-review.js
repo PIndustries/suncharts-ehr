@@ -444,6 +444,9 @@ function visitSignedClaimChecks(s,ctx,sent){
   return check;
  });
 }
+function visitSignedClaimCanReopen(claim,ctx){
+ return claim?.status==='ready'&&claim.can_return_to_draft===true&&ctx.canWrite;
+}
 function visitEncounterClaimStatus(s,ctx,sent){
  let label='Claim details';
  const handoff=visitHandoffEvidence(s),checks=visitSignedClaimChecks(s,ctx,sent);
@@ -476,7 +479,8 @@ function visitEncounterClaimStatus(s,ctx,sent){
   line='Needs clinician signature';
  }else if(missing){
   line=['no-charges','no-services'].includes(missing.key)?'Add procedures to prepare the claim':missing.text;
-  if(visitSignedClaimInlineField(missing,s,ctx))label='Review claim';
+  const editableClaim=missing.group==='claim'&&visitSignedClaimCanReopen(s.claim,ctx);
+  if(editableClaim||visitSignedClaimInlineField(missing,s,ctx))label='Review claim';
   else action=codeIssue?'':visitSignedClaimIssueAction(missing,s,ctx);
  }else if(ready){
   line=ready.title;hint=ready.next;label=ready.finalSend||ready.manualReview?'Review claim':'Claim details';
@@ -605,8 +609,7 @@ function visitSignedClaimOverview(s,ctx,sent,detail,ready=null,checking=false,bl
  const handoff=!sent&&visitHandoffEvidence(s);
  const issues=!sent&&!ready?visitReviewMustFix(visitSignedClaimChecks(s,ctx,false)):[];
  const blocking=issues.length;
- const canEditReady=claim.status==='ready'&&claim.can_return_to_draft===true&&ctx.canWrite&&
-  issues.some(check=>check.key!=='claimmd-connection');
+ const canEditReady=visitSignedClaimCanReopen(claim,ctx)&&issues.some(check=>check.key!=='claimmd-connection');
  const editReady=canEditReady?visitReviewButton('Edit claim','class="primary" data-signed-claim-edit-ready'):'';
  const stage=checking?{tone:'neutral',title:'Checking claim details…',next:''}:ready?{tone:'neutral',title:ready.title,next:ready.next}:
   blocking&&!handoff?{tone:'warning',title:`${blocking} ${blocking===1?'thing':'things'} to fix before sending`}:

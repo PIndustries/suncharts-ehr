@@ -2758,8 +2758,8 @@ async function openEncounterPostedCoverage(button,{accountId=button?.dataset.app
  dialog.canCloseSheet=()=>!saving;
  dialog.addEventListener('close',()=>{
   if(!current())return;
-  const guide=$('visit-page-host')?.querySelector('[data-encounter-next]:not([hidden])');
-  (button?.isConnected&&encounterPostedCoverageAccount()?button:guide)?.focus({preventScroll:true});
+  const next=$('visit-page-host')?.querySelector('[data-encounter-next]:not([hidden])');
+  (button?.isConnected&&encounterPostedCoverageAccount()?button:next)?.focus({preventScroll:true});
  },{once:true});
  const message=text=>{node.replaceChildren();const error=document.createElement('p');error.role='alert';error.textContent=text;node.append(error);};
  let review;
@@ -3058,7 +3058,7 @@ function encounterStepPayments(body,revenue,status,s,model,locked){
  const apply=correction?`<button type="button" class="primary" data-apply-posted-coverage="${esc(correction.id)}" aria-haspopup="dialog">${postedCoverageActionLabel()}</button>`:'';
  const collect=reviewRecording?'<button type="button" class="primary" data-visit-collect data-review-payment-recording>Review payment recording</button>':
   reviewCard?'<button type="button" class="primary" data-visit-collect data-review-card-payment>Review card payment</button>':
-   canTakePayment?'<button type="button" class="primary" data-visit-collect>Take payment</button>':'';
+   canTakePayment?`<button type="button" class="primary" data-visit-collect>${draftInsured?`Take ${money(amount)} copay`:'Take payment'}</button>`:'';
  write(payment,`<div class="encounter-payment-summary" aria-live="polite"><p data-payment-summary>${esc(text)}</p>${unavailable}${correction?'<p>Posted as self-pay. Insurance is on file for this service date.</p>':''}${insurer?`<p class="muted" data-insurer-payment-summary>${esc(insurer)}</p>`:''}</div>${retry}${remittance}${apply}${collect}${receipt}${history?'<button type="button" class="text-button" data-open-encounter-payment-history>Payment history</button>':''}`);
  for(const button of ledger?.querySelectorAll('[data-visit-collect]')||[])button.hidden=true;
  let actions=destination.querySelector('[data-payment-detail-actions]');
@@ -3066,7 +3066,7 @@ function encounterStepPayments(body,revenue,status,s,model,locked){
  if(selfPay){
   const ctx=typeof visitBillingStateContext==='function'?visitBillingStateContext():{canCreate:typeof billingCan!=='function'||billingCan('create'),canWrite:typeof billingCan!=='function'||billingCan()};
   write(actions,visitBillingSelfPayDetails(s,newCoverage?{...ctx,canCreate:false}:ctx,encounterSelfPayCredits(s),{ledger:!!ledger,statements:!!statements,due:amount}));
-  return canTakePayment;
+  return;
  }
  // The ledger presents the receipt once. Keep receipts absent from that list (including
  // voids and visits without a charge account) and vetted correction actions accessible.
@@ -3090,7 +3090,6 @@ function encounterStepPayments(body,revenue,status,s,model,locked){
  if(draftInsured&&s.receipts?.length)links.push('<button type="button" data-visit-history="payments">Payment history and refunds</button>');
  const facts=draftInsured?visitBillingDraftPayments(s):'';
  write(actions,(facts?`<p>${esc(facts)}</p>`:'')+(links.length?`<div class="actions">${links.join('')}</div>`:''));
- return canTakePayment;
 }
 function encounterInsurerPayment(s,model){
  const insurance=s.insurance;
@@ -3108,11 +3107,10 @@ function encounterInsurerPayment(s,model){
 }
 function encounterNextAction(page,summary,model,codesDraft){
  const button=selector=>[...page.querySelectorAll(selector)].find(node=>!node.closest('[hidden],dialog:not([open])'));
- const follow=(label,control)=>control?{label,control,run:()=>control.click()}:null;
  const codes=button('[data-open-encounter-codes]');
- const finishCodes=codesDraft&&codes?{label:codesDraft.text,control:codes,run:event=>encounterOpenCodesDialog(event.currentTarget,'pending')}:null;
+ const finishCodes=codesDraft&&codes?{anchor:codes,label:codesDraft.text,run:event=>encounterOpenCodesDialog(event.currentTarget,'pending')}:null;
  const addCode=codes&&['diagnoses','procedures'].includes(codes.dataset.encounterCodesArea)?{
-  label:codes.dataset.encounterCodesArea==='diagnoses'?'Add diagnosis':'Add procedure',control:codes,run:event=>{
+  anchor:codes,label:codes.dataset.encounterCodesArea==='diagnoses'?'Add diagnosis':'Add procedure',run:event=>{
    const kind=codes.dataset.encounterCodesArea==='diagnoses'?'diagnosis':'procedure';
    const input=button('[data-note-code-search="'+kind+'"]');
    if(input){encounterContentScroll(input,'instant','codes');input.focus({preventScroll:true});}
@@ -3120,69 +3118,51 @@ function encounterNextAction(page,summary,model,codesDraft){
   }
  }:null;
  const collect=button('[data-step-payment] [data-visit-collect]');
- if(collect?.matches('[data-review-payment-recording],[data-review-card-payment]'))return follow(collect.textContent,collect);
+ if(collect?.matches('[data-review-payment-recording],[data-review-card-payment]'))return collect;
  if(!model.signed){
   const note=page.querySelector('#note-form'),sign=button('#note-form [data-action="sign"]');
   const missing=note&&sign&&typeof noteMissingForSign==='function'?noteMissingForSign(note):[];
   if(missing.length){
-   const field=note.elements[missing[0]],name={subjective:'subjective',objective:'objective',assessment:'assessment',plan:'plan'}[missing[0]];
-   return {label:missing.length===4?'Write note':`Add ${name}`,run(){encounterContentScroll(field,'instant','1');field?.focus({preventScroll:true});}};
+   const field=note.elements[missing[0]],name=missing[0];
+   return {anchor:field.closest('.note-grid')||field.parentElement,label:missing.length===4?'Write note':`Add ${name}`,run(){
+    encounterContentScroll(field,'instant','1');field.focus({preventScroll:true});
+   }};
   }
-  if(finishCodes||addCode)return finishCodes||addCode;
-  const combined=button('#note-form [data-action="sign-bill"],#note-form [data-review-after-sign]');
-  return combined?follow(combined.textContent,combined):follow('Sign note',sign);
+  return finishCodes||addCode||button('#note-form [data-action="sign-bill"],#note-form [data-review-after-sign]')||sign;
  }
  const post=button('[data-encounter-post-charges],#claim-screen-footer [data-visit-post-charges],#claim-screen-footer [data-post-and-send]');
  const claim=button('#claim-screen-footer [data-open-signed-claim-details]');
  const signedClaim=button('#claim-screen-footer .actions > button:not([data-open-signed-claim-details])');
- const remit=button('[data-step-payment] [data-revenue-remittance]');
  if(!model.closed&&summary.account?.status!=='posted'&&!model.sent){
   if(finishCodes||addCode)return finishCodes||addCode;
-  if(post)return follow(post.textContent,post);
+  if(post)return post;
  }
- const coverage=button('[data-step-payment] [data-apply-posted-coverage]');
- if(coverage)return follow(coverage.textContent,coverage);
- if(remit)return follow('Review insurer payment',remit);
- const response={claim_rejected:'Review returned claim',correct_claim:'Review corrected charges',denied:'Review payer decision',review_response:'Review insurer response'}[summary.state];
- if(summary.state==='claimmd_correction'&&(signedClaim||claim))return follow(signedClaim?.textContent||'Review clearinghouse hold',signedClaim||claim);
- if(response&&claim)return follow(response,claim);
- if(summary.state==='claim_cancelled'&&signedClaim)return follow(signedClaim.textContent,signedClaim);
- if(summary.state!=='claim_cancelled'&&!model.selfPay&&!model.sent&&(signedClaim||claim)){
-  const label=signedClaim?.textContent||claim.textContent;
-  return follow(label==='Claim details'?'Review claim':label,signedClaim||claim);
- }
- if(!collect&&claim&&['claimmd_received','waiting_insurer'].includes(summary.state))return follow('View claim status',claim);
- return follow('Take payment',collect);
+ const paymentFix=button('[data-step-payment] [data-apply-posted-coverage]')||button('[data-step-payment] [data-revenue-remittance]');
+ if(paymentFix)return paymentFix;
+ if(summary.state==='claimmd_correction'||summary.state==='claim_cancelled')return signedClaim||claim;
+ if(['claim_rejected','correct_claim','denied','review_response'].includes(summary.state)&&claim)return claim;
+ if(!model.selfPay&&!model.sent&&(signedClaim||claim))return signedClaim||claim;
+ if(!collect&&claim&&['claimmd_received','waiting_insurer'].includes(summary.state))return claim;
+ return collect;
 }
-function encounterNextSync(page,guide,action,patientDue,posted=false,{claimText='',paymentText=''}={}){
- const primary=guide.querySelector('[data-encounter-next]'),payment=guide.querySelector('[data-encounter-early-payment]');
- const claimCard=guide.querySelector('[data-guide-claim]'),patientCard=guide.querySelector('[data-guide-payment]');
- const payAction=!!action?.control?.hasAttribute('data-visit-collect');
- const actionCard=payAction&&paymentText?patientCard:claimCard;
- if(primary.parentElement!==actionCard)actionCard.append(primary);
- const claimStatus=guide.querySelector('[data-guide-claim-text]'),paymentStatus=guide.querySelector('[data-guide-payment-text]');
- if(claimStatus.textContent!==claimText)claimStatus.textContent=claimText;
- if(paymentStatus.textContent!==paymentText)paymentStatus.textContent=paymentText;
- claimStatus.parentElement.hidden=!claimText;
- paymentStatus.parentElement.hidden=!paymentText;
- const previous=page.encounterNextControl;
- if(previous!==action?.control){
-  previous?.removeAttribute('data-encounter-next-source');
-  action?.control?.setAttribute('data-encounter-next-source','');
-  page.encounterNextControl=action?.control;
+// Use the section's existing action whenever possible. Field shortcuts stay beside their inputs.
+function encounterNextSync(page,action){
+ let button=action;
+ if(action?.run){
+  button=page.encounterNextShortcut;
+  if(!button){
+   button=document.createElement('button');button.type='button';button.className='primary';
+   page.encounterNextShortcut=button;
+  }
+  if(button.textContent!==action.label)button.textContent=action.label;
+  button.onclick=action.run;
+  if(button.nextElementSibling!==action.anchor||button.parentElement!==action.anchor.parentElement)action.anchor.before(button);
+ }else page.encounterNextShortcut?.remove();
+ if(page.encounterNextControl!==button){
+  page.encounterNextControl?.removeAttribute('data-encounter-next');
+  button?.setAttribute('data-encounter-next','');
+  page.encounterNextControl=button;
  }
- const showPayment=patientDue>0&&!payAction;
- claimCard.hidden=!claimText&&!(action&&actionCard===claimCard);
- patientCard.hidden=!paymentText&&!showPayment;
- guide.hidden=claimCard.hidden&&patientCard.hidden;
- guide.classList.toggle('encounter-guide-balances',!!paymentText);
- primary.hidden=!action;primary.disabled=!!action?.control?.disabled;
- if(action&&primary.textContent!==action.label)primary.textContent=action.label;
- primary.onclick=action?.run||null;
- payment.hidden=!showPayment;
- payment.toggleAttribute('data-visit-collect',showPayment);
- const label=showPayment?`Take ${money(patientDue)} ${posted?'payment':'copay'}`:'';
- if(payment.textContent!==label)payment.textContent=label;
 }
 function encounterStepsSync(){
  const page=$('visit-page-host'),v=typeof activeVisit!=='undefined'?activeVisit:null;
@@ -3224,17 +3204,12 @@ function encounterStepsSync(){
   }
   const heading=$('encounter-progress');
   let stepper=$('encounter-stepper');if(!stepper){stepper=document.createElement('section');stepper.id='encounter-stepper';}
-  let guide=page.querySelector('[data-encounter-guide]');
-  if(!guide){
-   guide=document.createElement('div');guide.className='encounter-guide';guide.dataset.encounterGuide='';
-   guide.innerHTML='<div data-guide-claim><div hidden><strong>Insurance claim</strong><span data-guide-claim-text></span></div><button type="button" class="primary" data-encounter-next></button></div><div data-guide-payment><div hidden><strong>Patient payment</strong><span data-guide-payment-text></span></div><button type="button" data-encounter-early-payment></button></div>';
-  }
   stepper.hidden=!showing;
   const editorRooming=$('visit-editor')?.querySelector('[id="encounter-rooming-vitals"]');
   const mountedRooming=Array.from(page.children).find(node=>node.id==='encounter-rooming-vitals');
   const roomingBlock=editorRooming||mountedRooming;
   if(editorRooming&&mountedRooming&&editorRooming!==mountedRooming)mountedRooming.remove();
-  const order=[heading,stepper,guide,roomingBlock,one,revenue,$('encounter-orders-actions')].filter(Boolean);
+  const order=[heading,stepper,roomingBlock,one,revenue,$('encounter-orders-actions')].filter(Boolean);
   let nextNode=null;
   for(const node of [...order].reverse()){
    if(node.parentNode!==page||node.nextElementSibling!==nextNode)page.insertBefore(node,nextNode);
@@ -3281,7 +3256,7 @@ function encounterStepsSync(){
   if(codesHeading)codesHeading.dataset.encounterScrollKey='codes';
   encounterStepMove(status,claimStatus);
   const paymentLocked=!model.signed||s.account?.status!=='posted';
-  const canCollect=encounterStepPayments(body(three),revenue,status,s,model,paymentLocked);
+  encounterStepPayments(body(three),revenue,status,s,model,paymentLocked);
   if(collectDialog?.open&&currentEncounterCollect(collectSession.encounter))
    paintEncounterCollectModal(hostedCopayStateFor(collectSession.encounter.appointment));
   const roomingHost=$('visit-rooming');
@@ -3360,6 +3335,7 @@ function encounterStepsSync(){
    label(roomingBlock,'Rooming & vitals','');
   }
   label(one,'Note','');
+  if(showClaim)label(claimStatus,'Insurance claim','');
   label(three,'Payment','');
 
   const codesDraft=encounterCodesDraftState(codeParent);
@@ -3411,13 +3387,7 @@ function encounterStepsSync(){
    stepper.innerHTML=markup;
    stepper.encounterMarkup=markup;
   }
-  const next=showing?encounterNextAction(page,s,model,codesDraft):null;
-  const posted=s.account?.status==='posted';
-  const patientDue=showing&&billingAllowed&&canCollect?(posted?s.patient.owes_now_cents:s.patient.copay_due_cents):0;
-  const showBalances=showing&&billingAllowed&&model.signed;
-  const claimText=showBalances&&showClaim?visitBillingStatus(s).headline:'';
-  const paymentText=showBalances?body(three).querySelector('[data-payment-summary]')?.textContent||'Checking balance…':'';
-  encounterNextSync(page,guide,next,patientDue,posted,{claimText,paymentText});
+  encounterNextSync(page,showing?encounterNextAction(page,s,model,codesDraft):null);
   encounterStepsWatchScroll(page,showing);
   if(showing&&!opening&&document.activeElement!==focused){
    const restore=focusedChip?stepper.querySelector(`[data-encounter-step-open="${focusedChip}"]`):focusedLabel;
