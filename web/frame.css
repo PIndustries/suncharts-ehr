@@ -239,10 +239,21 @@ html:has(#app.shell),body:has(#app.shell){height:100%;overflow:hidden;scroll-beh
 }
 .frame-admin-content :is(.integration-hero,.integration-section,.studio-toolbar){background:var(--surface);border:1px solid var(--line);box-shadow:none;border-radius:6px}
 /* Profile summaries share the frame surfaces and keep forms in sheets. */
-#patient-demographics .profile-cards{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+#chart>#patient-identity-panel{min-height:0;margin-bottom:12px}
+#patient-identity-panel>.section-head{align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.profile-identity-actions{display:flex;flex-wrap:wrap;gap:6px}
+.profile-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 20px;margin:0}
+.profile-facts>div{min-width:0}
+.profile-facts dd{margin:2px 0 0;overflow-wrap:anywhere}
+#patient-identity-panel>details{margin-top:12px}
+@media(min-width:1000px){.profile-facts{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:420px){.profile-facts{grid-template-columns:minmax(0,1fr)}}
+#patient-demographics .profile-cards{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:12px}
 .profile-card{min-width:0;margin:0;overflow-wrap:anywhere}
 .profile-card h2,#patient-identity-panel h2{font-size:var(--fs-sm)}
 .profile-card .summary-line{display:flex;justify-content:space-between;gap:12px;padding:6px 0}
+.profile-card .summary-line b{flex:none}
+.profile-card .summary-line span{min-width:0;text-align:end}
 .profile-card .summary-line b,#patient-identity-panel dt{font-size:var(--fs-xs);color:var(--muted);font-weight:500}
 @media(min-width:1000px){#patient-demographics .profile-cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
 /* Billing keeps navigation outside its scrolling work area. */

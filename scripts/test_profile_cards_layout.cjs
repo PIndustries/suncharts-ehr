@@ -10,6 +10,6 @@ assert.doesNotMatch(html,/<form|<input|<select|<textarea/);
 assert.match(html,/&lt;Synthetic>/);assert.match(html,/data-demographics-edit="address"/);assert.match(html,/data-demographics-edit="emergency"/);assert.match(html,/More ▾/);assert.match(html,/Send an intake form/);
 c.me.role='billing_staff';assert.doesNotMatch(vm.runInContext('demographicsSummary({content:{},history:[]})',c),/data-demographics-edit|data-portal-access/);
 assert.match(css,/@media\(min-width:1000px\)\{#patient-demographics \.profile-cards\{grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
-assert.match(source,/sheetOpen\('Edit '\+part,editor\)/);
+assert.match(source,/sheetOpen\(section\.title,editor\)/);
 assert.match(source,/profile\.version/);assert.match(source,/sameChart/);
 console.log('PASS Profile read-only cards, editor routes, escaped values, permissions and responsive columns');

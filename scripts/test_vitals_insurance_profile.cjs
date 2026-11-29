@@ -95,11 +95,20 @@ async function main(){
  let finishCards;context.api=()=>new Promise(done=>{finishCards=done;});
  const loadingCards=evaluate('loadInsuranceCardImages()');node('insurance-card-images').innerHTML='other chart';context.selected='other-patient';finishCards({items:[]});await loadingCards;assert.equal(node('insurance-card-images').innerHTML,'other chart');context.selected='synthetic-patient';context.api=async()=>({items:[]});
  context.workspace.billing.coverages=[];evaluate('renderPatientInsurance()');html=node('insurance-workspace').innerHTML;assert.match(html,/No insurance recorded for this visit date/);assert.match(html,/Inactive &amp; prior \(0\)/);assert.match(html,/\+ Add insurance/);
- context.profile={version:0,content:{pronouns:'they/them'},history:[]};html=evaluate('demographicsSummary(profile)');
- assert.match(html,/Pronouns.*they\/them/);assert.match(html,/No contact details yet/);assert.match(html,/Blank fields have not been collected yet/);assert.match(html,/<\/div><details><summary>Change history/);assert.doesNotMatch(html,/<summary>More ▾<\/summary><details><summary>Change history/);
- context.chartSection='profile';context.workspace.demographics.content={pronouns:'they/them'};
+ context.profile={version:0,content:{preferred_name:'Synthetic nickname',pronouns:'they/them',administrative_gender:'other'},history:[]};
+ html=evaluate('demographicsSummary(profile)');
+ assert.doesNotMatch(html,/Preferred name|Pronouns|Administrative gender|Blank fields have not been collected yet/);
+ assert.match(html,/<h2>Contact<\/h2>.*Mobile.*Email.*Language/);
+ assert.match(html,/<\/div><details><summary>Change history/);
+ assert.doesNotMatch(html,/<summary>More ▾<\/summary><details><summary>Change history/);
+ context.chartSection='profile';context.workspace.demographics.content=context.profile.content;
  context.identityData={patient:{mrn:'SYN-1',given_name:'Synthetic',family_name:'Patient',birth_date:'1980-03-12'},version:1,can_edit:true,history:[{version:1,created_at:'2026-11-24',actor_label:'Synthetic Staff',reason:'Synthetic correction',snapshot:{birth_date:'1980-03-12'}}]};
- evaluate('showPatientIdentity(identityData)');html=node('patient-identity-panel').innerHTML;assert.match(html,/Pronouns.*they\/them/);assert.match(html,/Mar 12, 1980/);assert.match(html,/<details><summary>Change history/);assert.match(html,/Synthetic correction/);assert.match(html,/data-profile-identity/);
+ evaluate('showPatientIdentity(identityData)');html=node('patient-identity-panel').innerHTML;
+ assert.match(html,/<dl class="profile-facts">/);
+ assert.match(html,/Preferred name.*Synthetic nickname.*Pronouns.*they\/them.*Administrative gender.*Other/);
+ assert.match(html,/Mar 12, 1980 · \d+ years old/);
+ assert.match(html,/<details><summary>Change history/);assert.match(html,/Synthetic correction/);
+ assert.match(html,/data-profile-identity/);assert.match(html,/data-profile-preferred/);
  const css=source('web/frame.css');assert.match(css,/\.pill.green\{[^}]*background:/);assert.match(css,/\.pill.amber\{[^}]*background:/);
  console.log('Vitals, insurance and profile regression checks passed (synthetic fixtures only).');
 }
