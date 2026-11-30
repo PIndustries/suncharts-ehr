@@ -1462,13 +1462,14 @@ function modifierOptionsRender(row){
  const host=row?.querySelector?.('[data-modifier-options]'),input=row?.querySelector?.('[name="modifiers"]');if(!host||!input)return;
  const claimCode=row.getAttribute?.('data-claim-modifier-picker');
  const code=claimCode||chargeRowCodeNow(row),chosen=String(input.value||'').toUpperCase().split(/[,\s]+/).filter(Boolean);
- const fit=claimCode?['XS','XE','XP','XU','59',...modifierChoicesFor(code).filter(code=>!['59','XS'].includes(code))]:modifierChoicesFor(code);
+ const fit=claimCode?[]:modifierChoicesFor(code);
  const key=code+'|'+chosen.join(',');if(host.dataset.key===key)return;host.dataset.key=key;
  const selected=row.querySelector('[data-line-modifier-summary]');
  if(selected){selected.textContent=chosen.join(', ');selected.hidden=!chosen.length;}
  const chip=m=>`<button type="button" class="modifier-chip${chosen.includes(m)?' is-on':''}" data-modifier-toggle="${esc(m)}" aria-pressed="${chosen.includes(m)}" title="${esc(modifierWords[m]||m)}">${esc(m)}<small>${esc(modifierWords[m]||'')}</small></button>`;
  const others=Object.keys(modifierWords).filter(m=>!fit.includes(m));
- host.innerHTML=`${code?fit.map(chip).join(''):'<small class="muted">Enter the code to see its modifiers</small>'}${chosen.filter(m=>!fit.includes(m)).map(chip).join('')}<select data-modifier-more aria-label="More modifiers"><option value="">More modifiers…</option>${others.filter(m=>!chosen.includes(m)).map(m=>`<option value="${m}">${m} · ${esc(modifierWords[m])}</option>`).join('')}</select>`;
+ const addLabel=claimCode?'Add modifier':'More modifiers';
+ host.innerHTML=`${code?fit.map(chip).join(''):'<small class="muted">Enter the code to see its modifiers</small>'}${chosen.filter(m=>!fit.includes(m)).map(chip).join('')}<select data-modifier-more aria-label="${addLabel}"><option value="">${addLabel}…</option>${others.filter(m=>!chosen.includes(m)).map(m=>`<option value="${m}">${m} · ${esc(modifierWords[m])}</option>`).join('')}</select>`;
 }
 function modifierToggle(row,m){
  const input=row?.querySelector('[name="modifiers"]');if(!input)return;

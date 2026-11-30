@@ -116,7 +116,7 @@ async function checkClaimResponse(browser,viewport,returned=false,held=false){
   related_lines:[{index:1,code:'20553',modifiers:'',description:'Synthetic related procedure'}]};
  const position={needs_correction:true,correction:source};
  const correctionPath='/api/v1/billing/claims/'+claim.id+'/claimmd-correction';
- let draft=null;
+ let draft=null,rejectNextCorrectionSave=false;
  const correction=()=>({claim_version:claim.version,source,draft,portal_url:'https://www.claim.md/'});
  const summary={...billing.summary,claim,state:held?'claimmd_correction':returned?'claim_rejected':'denied',
   insurance:{...billing.summary.insurance,status:held?'submitted':returned?'rejected':'denied',...(held?{claimmd:position}:{})}};
@@ -133,6 +133,10 @@ async function checkClaimResponse(browser,viewport,returned=false,held=false){
    writes.push({path,body});
    if(path.endsWith('/denial'))return r.respond({status:200,contentType:'application/json',body:'{}'});
    if(held&&path===correctionPath){
+    if(rejectNextCorrectionSave&&r.method()==='PUT'){
+     rejectNextCorrectionSave=false;
+     return r.respond({status:409,contentType:'application/json',body:JSON.stringify({message:'The claim changed while you were editing.'})});
+    }
     draft={modifiers:body.modifiers,...(body.reviewed?{reviewed_at:appointment.ends_at}:{})};
     return r.respond({status:200,contentType:'application/json',body:JSON.stringify(correction())});
    }
@@ -168,21 +172,26 @@ async function checkClaimResponse(browser,viewport,returned=false,held=false){
    await page.waitForSelector(field,{visible:true});
    assert.equal(await page.$eval(field,input=>input.value),'50');
    assert.equal(await page.$(details+' [data-denial-action]'),null);
-   assert.match(await page.$eval(details,node=>node.innerText),/64405.*20553/s);
+   assert.equal(await page.$eval(details+' [data-held-source-warning] p',node=>node.textContent),source.message);
    assert.equal(await page.$eval(field,input=>input.readOnly),false);
-   assert.match(await page.$eval(details+' #held-modifier-help',node=>node.innerText),/signed note documents separate structures/);
+   assert.match(await page.$eval(details+' #held-modifier-help',node=>node.innerText),/could not verify a modifier.*signed note.*payer/s);
+   assert.equal(await page.$eval(details+' [data-held-line-preview] output',node=>node.textContent),'64405-50');
+   const addModifier=details+' select[data-modifier-more][aria-label="Add modifier"]';
    const xs=details+' [data-modifier-toggle="XS"]';
-   assert.equal(await page.$eval(xs,button=>button.getAttribute('aria-pressed')),'false');
+   assert.equal(await page.$(xs),null,'unverified modifiers are choices rather than suggestions');
+   assert.equal(await page.$eval(addModifier+' option[value="XS"]',option=>option.textContent),'XS · Separate structure');
+   assert.equal(await page.$eval(addModifier+' option[value="59"]',option=>option.textContent),'59 · Distinct procedure');
    assert.deepEqual(writes,[],'showing modifier options never changes the claim');
    const screenshotDir=process.env.CLAIM_DETAILS_SCREENSHOT_DIR;
    if(screenshotDir){
     await page.waitForFunction(selector=>getComputedStyle(document.querySelector(selector)).opacity==='1',{},details);
     await (await page.$(details)).screenshot({path:path.join(screenshotDir,`held-claim-modifiers-${viewport.width}.png`)});
    }
-   await page.locator(xs).click();
+   await page.select(addModifier,'XS');
    await page.waitForFunction(()=>document.querySelector('[data-held-save-status]')?.textContent==='Draft saved');
    assert.equal(await page.$eval(xs,button=>button.getAttribute('aria-pressed')),'true');
    assert.equal(await page.$eval(field,input=>input.value),'50 XS');
+   assert.equal(await page.$eval(details+' [data-held-line-preview] output',node=>node.textContent),'64405-50-XS');
    assert.deepEqual(writes,[{path:correctionPath,body:{report_id:source.report_id,submission_id:source.submission_id,line_index:0,modifiers:['50','XS']}}]);
    const note=details+' [data-held-open-note]';
    await page.waitForSelector(note,{visible:true});
@@ -201,12 +210,33 @@ async function checkClaimResponse(browser,viewport,returned=false,held=false){
    await page.locator(details+' [data-held-confirm]').click();
    const link=details+' a[href="https://www.claim.md/"]';
    await page.waitForSelector(link,{visible:true});
-   assert.match(await page.$eval(details,node=>node.innerText),/SYN-CLAIMMD-467.*50, XS/s);
+   assert.match(await page.$eval(details,node=>node.innerText),/SYN-CLAIMMD-467.*64405-50-XS/s);
    assert.deepEqual(writes,[writes[0],{path:correctionPath,body:{...writes[0].body,reviewed:true}}]);
    assert.match(await page.$eval(link,node=>node.textContent),/Continue in Claim.MD/);
    assert.equal(await page.$(details+' [data-signed-claim-send]'),null);
+
+   const editModifiers=details+' [data-held-edit]';
+   await page.locator(editModifiers).click();
+   await page.waitForSelector(field,{visible:true});
+   assert.equal(await page.$eval(field,input=>input.value),'50 XS');
+   rejectNextCorrectionSave=true;
+   await page.locator(field).fill('50 59');
+   const discard=details+' [data-held-discard]';
+   await page.waitForSelector(discard,{visible:true});
+   assert.match(await page.$eval(details+' [data-held-save-status]',node=>node.innerText),/Could not save draft/);
+   await page.locator(discard).click();
+   await page.waitForSelector(link,{visible:true});
+   assert.match(await page.$eval(details,node=>node.innerText),/64405-50-XS/);
+   assert.equal(writes.length,3,'discarding failed edits does not write the last saved value again');
+
+   await page.locator(editModifiers).click();
+   await page.locator(field).fill('50 59');
+   await page.waitForFunction(()=>document.querySelector('[data-held-line-preview] output')?.textContent==='64405-50-59'&&
+     document.querySelector('[data-held-save-status]')?.textContent==='Draft saved');
+   assert.deepEqual(writes[3],{path:correctionPath,body:{...writes[0].body,modifiers:['50','59']}});
+   assert.equal(await page.$(link),null,'the changed draft still needs review');
    assert.deepEqual(errors,[]);
-   console.log(viewport.width+'px PASS held claim: verified line focus, autosave, signed note round trip, single confirmation and scoped Claim.MD portal handoff');
+   console.log(viewport.width+'px PASS held claim: source warning, unverified rule, combined modifiers, signed note round trip, review, discard and reopen without sending');
    return;
   }
   assert.match(await page.$eval(summarySelector,n=>n.innerText),returned?/Returned before payer acceptance.*Review returned claim/s:/Review payer decision/);
@@ -280,7 +310,9 @@ async function checkClaimResponse(browser,viewport,returned=false,held=false){
   assert.deepEqual(errors,[]);
   console.log(viewport.width+'px PASS denied claim: visible primary, scoped appeal, cancelled write-off, confirmed move to synthetic patient balance');
  }catch(error){
-  console.error(viewport.width,returned?'returned':'denied',errors,writes,await page.evaluate(()=>({
+  console.error(viewport.width,held?'held':returned?'returned':'denied',errors,writes,await page.evaluate(()=>({
+   route:location.hash,heading:document.getElementById('page-title')?.textContent,
+   claim:document.querySelector('[data-encounter-claim-status]')?.innerText,
    notice:document.getElementById('notice')?.textContent,dialogs:[...document.querySelectorAll('dialog[open]')].map(n=>n.innerText.slice(0,900)),
    otherOpen:document.querySelector('[data-signed-claim-other]')?.open,
   })));
