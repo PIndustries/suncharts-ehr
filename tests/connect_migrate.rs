@@ -26,7 +26,7 @@ use uuid::Uuid;
 const SECRET: &str = "synthetic-connect-test-key-not-production";
 const ORIGIN: &str = "http://127.0.0.1:8099";
 
-#[path = "support/claimmd_deletion.rs"]
+#[path = "connect_migrate/claimmd_deletion.rs"]
 mod claimmd_deletion;
 
 #[tokio::test]

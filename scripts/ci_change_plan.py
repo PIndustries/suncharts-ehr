@@ -143,8 +143,9 @@ def build_plan(changed_files: list[str]) -> dict[str, object]:
             migration_smoke = True
 
         if path.startswith("tests/") and path.endswith(".rs"):
-            candidate = Path(path).stem
-            if candidate != "migration_smoke" and (ROOT / path).is_file():
+            # Modules in tests/<target>/ belong to tests/<target>.rs.
+            candidate = Path(Path(path).parts[1]).stem
+            if candidate != "migration_smoke" and (ROOT / "tests" / f"{candidate}.rs").is_file():
                 rust_tests.add(candidate)
         direct_rust = _direct_rust_test(path)
         if direct_rust:
