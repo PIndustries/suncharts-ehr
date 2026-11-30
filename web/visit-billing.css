@@ -822,6 +822,9 @@ dialog.encounter-codes-dialog[open]{display:flex;flex-direction:column}
 .signed-claim-meta dt label{display:inline;font:inherit}
 .signed-claim-meta [data-signed-claim-auth-status]:empty{display:none}
 .signed-claim-meta dd,.signed-claim-stage-facts dd{font-weight:600;margin:0}
+[data-claimmd-route-choice]{grid-column:1/-1}
+[data-claimmd-route-choice] select{max-width:100%}
+[data-claimmd-prepare-form] .modifier-options{max-width:none}
 .signed-claim-box-number{white-space:nowrap}
 .signed-claim-stage{margin:16px 0 20px;padding:16px;border:1px solid var(--line);border-radius:10px;background:var(--surface-soft)}
 .signed-claim-stage[data-tone=warning]{border-color:var(--warning-line);background:var(--warning-bg)}

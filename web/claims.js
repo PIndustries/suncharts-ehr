@@ -1251,6 +1251,7 @@ async function openClaimMdOriginalReview(context=claimContextSnapshot()){
  }
  const lines=options.lines;
  if(!/^\d{4}-\d{2}-\d{2}$/.test(options.service_date)||!Array.isArray(lines)||!lines.length||
+  !/^[a-f0-9]{64}$/.test(options.review_token)||
   lines.some(line=>!Number.isSafeInteger(line?.index)||line.index<0||typeof line.code!=='string')||
   new Set(lines.map(line=>line.index)).size!==lines.length){
   status.textContent='SunCharts could not verify the claim details. Reload this claim before continuing.';
@@ -1261,34 +1262,69 @@ async function openClaimMdOriginalReview(context=claimContextSnapshot()){
   status.textContent='Set a clinic billing NPI in Billing organizations before preparing a new original claim.';
   return;
  }
- const payer=options.default_route||claim.snapshot?.account?.coverage_snapshot?.payer?.content;
- const defaultLabel=[payer?.payer_name||payer?.name,payer?.payer_code].filter(Boolean).join(' · ');
- const local=options.local_blue_route;
- const localLabel=local?.payer_name&&local.payer_code?`${local.payer_name} · ${local.payer_code}`:'';
+ const routing=options.route_selection;
+ const available=['home','local_blue'].filter(route=>Array.isArray(routing?.selectable)&&routing.selectable.includes(route)&&
+  typeof routing[route]?.payer_name==='string'&&routing[route].payer_name&&
+  typeof routing[route]?.payer_code==='string'&&routing[route].payer_code);
+ const routes=new Map(available.map(route=>[route,`${routing[route].payer_name} · ${routing[route].payer_code}`]));
+ const chooseRoute=routes.size>1;
+ const effective=routing?.requires_choice===false&&routes.has(routing.effective)?routing.effective:'';
+ if(!effective&&(!chooseRoute||routing?.requires_choice!==true)){
+  status.textContent='SunCharts could not confirm a payer destination. Reload the claim to check its route.';
+  reload.hidden=false;
+  return;
+ }
+ const control=options.patient_control;
+ const mrn=control?.source==='mrn'&&typeof control.value==='string'&&control.value;
+ const accountNumber=mrn?`${mrn} (patient MRN)`:
+  control?.source==='generated_native'?'SunCharts claim number (no usable MRN)':'';
+ if(!accountNumber){
+  status.textContent='SunCharts could not confirm which account number to use. Reload the claim before continuing.';
+  reload.hidden=false;
+  return;
+ }
+ const baseline=lines.map(line=>claimMdOriginalModifiers(line.modifiers));
  status.textContent=claimMdDeletionConfirmed;
  panel.insertAdjacentHTML('beforeend',`<form data-claimmd-prepare-form>
-  <p>Prepare a new original claim for this encounter. You can review the draft before sending.</p>
-  <dl class="signed-claim-stage-facts"><div><dt>Default destination</dt><dd>${esc(defaultLabel||'See the current claim for its payer')}</dd></div>
-  <div><dt>Clinic billing NPI</dt><dd>${esc(options.clinic_billing_npi)}</dd></div></dl>
+  <dl class="signed-claim-stage-facts">
+  <div><dt>Clinic billing NPI</dt><dd>${esc(options.clinic_billing_npi)}</dd></div>
+  <div><dt>Claim account number</dt><dd>${esc(accountNumber)}</dd></div>
+  <div${chooseRoute?' data-claimmd-route-choice':''}><dt id="recovery-payer-label">Claim destination</dt><dd>${chooseRoute?
+   `<select name="payer_route" required aria-labelledby="recovery-payer-label">
+   <option value="" disabled${effective?'':' selected'}>Choose payer destination</option>
+   ${[...routes].map(([route,label])=>`<option value="${route}"${effective===route?' selected':''}>${esc(label)}</option>`).join('')}</select>`:
+   esc(routes.get(effective))}</dd></div></dl>
   <div class="form-grid"><label>Service date <input type="date" name="service_date" value="${esc(options.service_date)}" required></label></div>
-  ${localLabel?`<label><input type="checkbox" name="use_local_blue"> Use local Blue route ${esc(localLabel)}</label>`:''}
-  ${options.mrn_available===true?'<label><input type="checkbox" name="use_mrn"> Use the patient MRN as the claim account number</label>':''}
-  <label><input type="checkbox" name="route_reviewed" required> I reviewed the clinic billing NPI and the selected payer route.</label>
-  <fieldset><legend>Procedure modifiers</legend><p class="muted">Use up to four codes per line. Change modifiers only when the signed note and payer requirements support the change.</p>
-  <div class="form-grid">${lines.map(line=>`<label>Line ${line.index+1} · ${esc(line.code)} <input name="modifiers_${line.index}" value="${esc(claimMdOriginalModifiers(line.modifiers).join(' '))}" maxlength="20"></label>`).join('')}</div>
-  <label data-claimmd-confirm-modifiers hidden><input type="checkbox" name="confirm_modifiers"> I verified the modifier changes against the signed documentation and payer requirements.</label></fieldset>
+  <fieldset><legend>Procedure modifiers</legend>
+  <div class="form-grid">${lines.map((line,index)=>{
+   const search=`recovery-modifier-${line.index}`;
+   return `<section data-claim-modifier-picker="${esc(line.code)}" data-claimmd-modifier-line="${line.index}">
+    <b>Line ${line.index+1} · ${esc(line.code)}</b>
+    <input type="hidden" name="modifiers" value="${esc(baseline[index].join(' '))}">
+    <div class="modifier-options" data-modifier-options></div>
+    <label>Add modifier for line ${line.index+1} <input type="search" id="${search}" name="${search}" placeholder="Search by code or name" data-claim-modifier-search>${typeaheadMarkup(search,search)}</label>
+   </section>`;
+  }).join('')}</div>
+  <p class="muted" data-claimmd-modifier-changes role="status" hidden></p></fieldset>
   <label>Reason for preparing the new original <textarea name="recovery_reason" maxlength="1000" required></textarea></label>
-  <div class="actions"><button type="submit" class="primary">Prepare original draft</button><button type="button" data-sheet-close>Cancel</button></div>
+  <p class="muted">Sending is a separate step after draft review.</p>
+  <div class="actions"><button type="submit" class="primary">Review &amp; prepare draft</button><button type="button" data-sheet-close>Cancel</button></div>
  </form>`);
  const form=panel.querySelector('[data-claimmd-prepare-form]'),submit=form.querySelector('[type="submit"]');
- const attest=form.elements.confirm_modifiers,attestRow=attest.closest('label');
+ const modifierChanges=form.querySelector('[data-claimmd-modifier-changes]');
+ const modifierLines=[...form.querySelectorAll('[data-claimmd-modifier-line]')];
+ for(const row of modifierLines)mountClaimModifierSearch(row);
  const requestId=crypto.randomUUID();
- const selections=()=>lines.map(line=>({index:line.index,modifiers:claimMdOriginalModifiers(form.elements.namedItem(`modifiers_${line.index}`).value)}));
+ const selections=()=>modifierLines.map((row,index)=>({index:lines[index].index,modifiers:claimMdOriginalModifiers(row.querySelector('[name="modifiers"]').value)}));
  form.addEventListener('input',event=>{
-  if(event.target.name==='use_local_blue')form.elements.route_reviewed.checked=false;
-  if(!event.target.name?.startsWith('modifiers_'))return;
-  const differs=selections().some((row,index)=>row.modifiers.join(' ')!==claimMdOriginalModifiers(lines[index].modifiers).join(' '));
-  attest.checked=false;attest.required=differs;attestRow.hidden=!differs;
+  if(event.target.name!=='modifiers')return;
+  const changes=selections().flatMap((row,index)=>{
+   const from=baseline[index].join(' '),to=row.modifiers.join(' ');
+   return from===to?[]:[`Line ${row.index+1} ${from||'none'} → ${to||'none'}`];
+  });
+  modifierChanges.hidden=!changes.length;
+  modifierChanges.textContent=changes.length?`${changes.join(' · ')}. Check against the signed note and payer requirements.`:'';
+  submit.textContent=changes.length?'Confirm changes & prepare draft':'Review & prepare draft';
  });
  form.elements.service_date.focus();
  form.addEventListener('submit',event=>{
@@ -1303,14 +1339,15 @@ async function openClaimMdOriginalReview(context=claimContextSnapshot()){
   const modifiers=selections(),reason=form.elements.recovery_reason.value.trim();
   const invalid=modifiers.find(row=>row.modifiers.length>4||new Set(row.modifiers).size!==row.modifiers.length||
    row.modifiers.some(value=>!(/^[A-Z0-9]{2}$/).test(value)));
-  const changed=modifiers.some((row,index)=>row.modifiers.join(' ')!==claimMdOriginalModifiers(lines[index].modifiers).join(' '));
-  if(!reason||invalid||!form.elements.route_reviewed.checked||changed&&!attest.checked){
+  const route=form.elements.payer_route?.value||(!chooseRoute?effective:'');
+  const validRoute=routes.has(route);
+  if(!reason||invalid||!validRoute){
    status.textContent=invalid?'Enter up to four different two-character modifiers per line.':
-    !reason?'Enter a reason for preparing the new original.':'Confirm the routing and any modifier changes before preparing the draft.';
+    !validRoute?'Choose the payer destination before preparing the draft.':'Enter a reason for preparing the new original.';
    return;
   }
-  const body={request_id:requestId,service_date:form.elements.service_date.value,
-   use_mrn:form.elements.use_mrn?.checked===true,use_local_blue:form.elements.use_local_blue?.checked===true,
+  const body={request_id:requestId,service_date:form.elements.service_date.value,review_token:options.review_token,
+   ...(chooseRoute?{use_local_blue:route==='local_blue'}:{}),
    route_reviewed:true,modifiers,reason};
   void (async()=>{
    preparing=true;submit.disabled=true;const unlock=lockClaimForm(form);

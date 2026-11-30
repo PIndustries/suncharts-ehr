@@ -174,7 +174,7 @@ function typeaheadFill(name,id,label){
 // Typing a name that matches exactly one record, then tabbing or clicking away, chooses it.
 function typeaheadTabPick(state){
  const query=typeaheadQuery(state);
- if(state.idField.value||!query||state.picked===state.input.value)return;
+ if(state.explicitPick||state.idField.value||!query||state.picked===state.input.value)return;
  const exact=typeaheadSort(state,query,state.all()).filter(item=>String(state.label(item)||'').trim().toLowerCase()===query);
  if(exact.length===1)typeaheadCommit(state,exact[0]);
 }
@@ -230,7 +230,7 @@ function attachTypeahead(input,options={}){
   load:typeof options.load==='function'?options.load:null,
   all:typeof options.all==='function'?options.all:(options.load?null:(()=>[])),
   label:options.label||(item=>String(item?.name??'')),sub:options.sub||null,onPick:options.onPick||null,
-  sourceLabel:options.sourceLabel||'insurance company list',serverMatches:options.serverMatches===true,
+  sourceLabel:options.sourceLabel||'insurance company list',serverMatches:options.serverMatches===true,explicitPick:options.explicitPick===true,
   limit:options.limit||12,request:0,timer:null,items:[],active:-1,pending:null,picked:'',
   onInput:()=>typeaheadInput(state),onFocus:()=>typeaheadFocus(state),onBlur:()=>typeaheadBlur(state),
   onKeydown:event=>typeaheadKeydown(state,event),onSubmit:()=>typeaheadTabPick(state)};

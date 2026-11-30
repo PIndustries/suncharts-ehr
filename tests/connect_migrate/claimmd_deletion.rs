@@ -411,17 +411,23 @@ async fn claimmd_deletion_roundtrip_prepares_one_reviewed_original_then_sends() 
     assert_eq!(review["local_blue_route"]["payer_code"], "22099");
     assert_eq!(review["clinic_billing_npi"], "1245319599");
     assert_eq!(review["mrn_available"], true);
+    assert_eq!(review["patient_control"]["source"], "mrn");
+    assert_eq!(review["patient_control"]["value"], mrn);
+    assert_eq!(review["route_selection"]["requires_choice"], true);
+    assert!(review["review_token"].is_string());
     assert_eq!(
         review["lines"],
         json!([
-            {"index":0,"code":"64405","modifiers":["50"]},{"index":1,"code":"20553","modifiers":[]}
+            {"index":0,"code":"64405","modifiers":["50"]},
+            {"index":1,"code":"20553","modifiers":[]}
         ])
     );
     let version = review["claim_version"].as_i64();
     let corrected_day = "2026-10-02";
     let request = json!({
-        "request_id":Uuid::new_v4(),"service_date":corrected_day,"use_mrn":true,
+        "request_id":Uuid::new_v4(),"service_date":corrected_day,
         "use_local_blue":true,"route_reviewed":true,"reason":"Reviewed exact synthetic correction",
+        "review_token":review["review_token"],
         "modifiers":[{"index":0,"modifiers":["50","XS"]},{"index":1,"modifiers":[]}]
     });
     for invalid_day in [
@@ -451,6 +457,14 @@ async fn claimmd_deletion_roundtrip_prepares_one_reviewed_original_then_sends() 
         .await
         .0,
         400
+    );
+    let mut stale = request.clone();
+    stale["review_token"] = json!("stale-review");
+    assert_eq!(
+        schedule_call(&held.router, &held.actor, "POST", &path, stale, version)
+            .await
+            .0,
+        409
     );
     let (status, draft) = schedule_call(
         &held.router,
