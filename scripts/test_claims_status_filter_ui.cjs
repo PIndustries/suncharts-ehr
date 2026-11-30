@@ -27,7 +27,7 @@ const claims=[
 const remittances=[payment(30,'staged'),payment(31,'reconciled'),payment(32,'posted'),
  payment(33,'reversed'),payment(34,'rejected'),payment(35,'unrecognized')];
 
-function fixture({write=true,claimRows=claims,remittanceRows=remittances,history=false}={}){
+function fixture({write=true,claimRows=claims,remittanceRows=remittances,history=false,modifierPicker=false}={}){
  const dom=new JSDOM('<nav id="workspace-navigation"><button id="nav-claims"></button></nav><div id="clinical-workspace" hidden></div><div id="tools"></div>',{runScripts:'outside-only',pretendToBeVisual:true,url:'https://suncharts.test/'});
  const ctx=dom.getInternalVMContext(),doc=ctx.document,calls=[],routes=new Map(),opened=[],panels=[];
  const $=name=>doc.getElementById(name);
@@ -79,6 +79,10 @@ function fixture({write=true,claimRows=claims,remittanceRows=remittances,history
    throw new Error(`Unexpected API ${path}`);
   }
  });
+ if(modifierPicker){
+  for(const file of ['typeahead.js','billing.js'])vm.runInContext(fs.readFileSync('web/'+file,'utf8'),ctx);
+  ctx.billingWrite=()=>write;
+ }
  for(const file of ['display-format.js','visit-billing.js','claim-problems.js','claims.js'])vm.runInContext(fs.readFileSync('web/'+file,'utf8'),ctx);
  // Exercise the real record-loader and its guards with a lightweight claim-detail template.
  ctx.claimScreenMarkup=row=>`<p data-opened-claim="${row.id}">${row.control_number}</p>`;
@@ -505,6 +509,95 @@ const waitFor=async test=>{
  assert(!receiptFlow.paths().some(path=>path.endsWith('/837p')||path.endsWith('/delivery')));
  console.log('PASS Check delivery matches the original Claim.MD receipt in the same claim drawer');
  receiptFlow.dom.window.close();
+ }
+
+ {
+ const original=claim(120,'void',{version:7,claimmd_deletion_reconciled:true});
+ const draft=claim(121,'draft',{version:1,parent_id:original.id,patient_id:original.patient_id,account_id:original.account_id});
+ const path=`${claimsBase}/${original.id}/claimmd-correction/prepare-original`;
+ const home={payer_name:'Synthetic home payer',payer_code:'00200'},local={payer_name:'Synthetic Local Blue',payer_code:'22099'};
+ const review={claim_version:7,service_date:'2026-11-01',clinic_billing_npi:'1234567893',review_token:'a'.repeat(64),
+  lines:[{index:0,code:'64405',modifiers:['50']},{index:1,code:'20553',modifiers:[]}],
+  patient_control:{source:'mrn',value:'SYN-MRN-120'}};
+ const savedLocal={effective:'local_blue',selectable:['home','local_blue'],requires_choice:false,home,local_blue:local};
+ const fixedLocal={...savedLocal,selectable:['local_blue']};
+ const undecided={...savedLocal,effective:null,requires_choice:true};
+ async function recoveryFixture(routing,patientControl=review.patient_control){
+  const f=fixture({claimRows:[original],modifierPicker:true});
+  const posted=[];
+  f.routes.set(path,(method,body,version)=>{
+   if(method==='GET')return {...review,route_selection:routing,patient_control:patientControl};
+   assert.equal(version,original.version);
+   posted.push(JSON.parse(JSON.stringify(body)));
+   f.setClaims([original,draft]);
+   return {claim_id:draft.id,claim_version:draft.version,status:'draft'};
+  });
+  await f.ctx.showClaimsWorkspace();
+  await f.click(`[data-claim-open="${original.id}"]`);
+  const form=f.$q('[data-claimmd-prepare-form]');
+  assert.ok(form);
+  assert.equal(form.querySelector('input[type="checkbox"]'),null);
+  assert.match(form.textContent,/Clinic billing NPI\s*1234567893/);
+  assert.ok([...form.querySelectorAll('[name="modifiers"]')].every(input=>input.type==='hidden'));
+  form.elements.recovery_reason.value='Synthetic recovery review';
+  const submit=()=>form.dispatchEvent(new f.ctx.Event('submit',{bubbles:true,cancelable:true}));
+  return {f,form,posted,submit};
+ }
+ const {f:focused,form,posted,submit}=await recoveryFixture(savedLocal);
+ assert.equal(form.elements.payer_route.value,'local_blue','keep the independently known destination');
+ assert.match(form.textContent,/SYN-MRN-120 \(patient MRN\)/);
+ const firstLine=form.querySelector('[data-claimmd-modifier-line="0"]');
+ const secondLine=form.querySelector('[data-claimmd-modifier-line="1"]');
+ const changeNote=form.querySelector('[data-claimmd-modifier-changes]');
+ const prepare=form.querySelector('button[type="submit"]');
+ assert.equal(changeNote.hidden,true);
+ assert.equal(prepare.textContent,'Review & prepare draft');
+ const search=firstLine.querySelector('[data-claim-modifier-search]');
+ const query=value=>{search.value=value;search.dispatchEvent(new focused.ctx.Event('input',{bubbles:true}));};
+ const find=value=>[...firstLine.querySelectorAll('[role="option"]')].find(option=>option.querySelector('b').textContent===value);
+ search.focus();
+ assert.ok(firstLine.querySelectorAll('[role="option"]').length>12,'the entire shared catalog is available');
+ query('separate structure');
+ assert.match(find('XS').textContent,/Separate structure/);
+ assert.equal(firstLine.querySelectorAll('[role="option"]').length,1);
+ query('XS');
+ search.blur();
+ assert.equal(firstLine.querySelector('[name="modifiers"]').value,'50','unselected search is not a modifier edit');
+ search.focus();find('XS').click();
+ assert.equal(firstLine.querySelector('[name="modifiers"]').value,'50 XS');
+ assert.match(changeNote.textContent,/Line 1 50 → 50 XS/);
+ assert.equal(prepare.textContent,'Confirm changes & prepare draft');
+ assert.equal(secondLine.querySelector('[name="modifiers"]').value,'');
+ firstLine.querySelector('[data-modifier-toggle="XS"]').click();
+ assert.equal(changeNote.hidden,true,'returning to the saved order clears the note');
+ search.focus();query('XS');find('XS').click();
+ assert.equal(posted.length,0,'the picker and route controls make no write');
+ submit();
+ assert.equal(posted.length,1);
+ assert.equal(posted[0].use_mrn,undefined,'the server applies the reviewed MRN default');
+ assert.equal(posted[0].use_local_blue,true);
+ assert.equal(posted[0].route_reviewed,true);
+ assert.equal(posted[0].review_token,review.review_token);
+ assert.deepEqual(posted[0].modifiers,[{index:0,modifiers:['50','XS']},{index:1,modifiers:[]}]);
+ await new Promise(resolve=>setTimeout(resolve,0));
+ assert.ok(focused.$q(`[data-opened-claim="${draft.id}"]`));
+ assert.ok(!focused.paths().some(route=>route.endsWith('/837p')||route.endsWith('/delivery')));
+ focused.dom.window.close();
+
+ const explicit=await recoveryFixture(undecided,{source:'generated_native'});
+ assert.equal(explicit.form.elements.payer_route.value,'','an available alternative is not a saved decision');
+ assert.match(explicit.form.textContent,/SunCharts claim number \(no usable MRN\)/);
+ explicit.submit();assert.equal(explicit.posted.length,0);
+ explicit.form.elements.payer_route.value='home';
+ explicit.submit();assert.equal(explicit.posted[0].use_local_blue,false);
+ explicit.f.dom.window.close();
+
+ const fixed=await recoveryFixture(fixedLocal);
+ assert.equal(fixed.form.elements.payer_route,undefined,'a single confirmed destination needs no control');
+ assert.match(fixed.form.textContent,/Synthetic Local Blue · 22099/);
+ fixed.submit();assert.equal(fixed.posted[0].use_local_blue,undefined);
+ fixed.f.dom.window.close();
+ console.log('PASS deleted claim recovery shows confirmed billing details and selects ordered catalog modifiers without sending');
  }
 
  for(const item of [f,empty,actions,readOnly,visit,guided,canceled,coverage,slowCoverage,refresh,lineage])item.dom.window.close();

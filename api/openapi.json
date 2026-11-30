@@ -7896,7 +7896,10 @@
                     "service_date",
                     "lines",
                     "clinic_billing_npi",
-                    "mrn_available"
+                    "mrn_available",
+                    "route_selection",
+                    "patient_control",
+                    "review_token"
                   ],
                   "properties": {
                     "claim_version": {
@@ -7967,6 +7970,84 @@
                     },
                     "mrn_available": {
                       "type": "boolean"
+                    },
+                    "route_selection": {
+                      "type": "object",
+                      "required": [
+                        "effective",
+                        "selectable",
+                        "requires_choice",
+                        "home",
+                        "local_blue"
+                      ],
+                      "properties": {
+                        "effective": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "enum": [
+                            "home",
+                            "local_blue",
+                            null
+                          ]
+                        },
+                        "selectable": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "enum": [
+                              "home",
+                              "local_blue"
+                            ]
+                          }
+                        },
+                        "requires_choice": {
+                          "type": "boolean"
+                        },
+                        "home": {
+                          "type": "object"
+                        },
+                        "local_blue": {
+                          "type": [
+                            "object",
+                            "null"
+                          ]
+                        }
+                      }
+                    },
+                    "patient_control": {
+                      "type": "object",
+                      "required": [
+                        "source",
+                        "value",
+                        "fallback_reason"
+                      ],
+                      "properties": {
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "mrn",
+                            "generated_native"
+                          ]
+                        },
+                        "value": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "fallback_reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      }
+                    },
+                    "review_token": {
+                      "type": "string",
+                      "description": "Opaque digest of the displayed payer route, billing identity, patient control source, and charge-line facts. Echo it on POST to reject stale review data."
                     },
                     "existing_claim_id": {
                       "type": "string",
@@ -8075,10 +8156,7 @@
                 "required": [
                   "request_id",
                   "service_date",
-                  "use_mrn",
-                  "use_local_blue",
                   "route_reviewed",
-                  "modifiers",
                   "reason"
                 ],
                 "properties": {
@@ -8091,16 +8169,19 @@
                     "format": "date"
                   },
                   "use_mrn": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "description": "Compatibility override. When omitted, SunCharts uses the unique unused current MRN or safely falls back to a generated native claim control."
                   },
                   "use_local_blue": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "description": "Required only when GET reports that a payer-route choice is needed. Otherwise omission preserves the single displayed route."
                   },
                   "route_reviewed": {
                     "const": true
                   },
                   "modifiers": {
                     "type": "array",
+                    "description": "Reviewed modifier selections. When omitted, recorded charge modifiers are preserved.",
                     "items": {
                       "type": "object",
                       "required": [
@@ -8124,6 +8205,10 @@
                         }
                       }
                     }
+                  },
+                  "review_token": {
+                    "type": "string",
+                    "description": "Opaque review token returned by GET. New clients should always echo it."
                   },
                   "reason": {
                     "type": "string",

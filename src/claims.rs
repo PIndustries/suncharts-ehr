@@ -155,7 +155,7 @@ struct NewClaim {
     local_blue_route_reviewed: Option<bool>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PrepareOriginalModifier {
     index: usize,
@@ -167,10 +167,15 @@ struct PrepareOriginalModifier {
 struct PrepareOriginalRequest {
     request_id: Uuid,
     service_date: NaiveDate,
-    use_mrn: bool,
-    use_local_blue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    use_mrn: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    use_local_blue: Option<bool>,
     route_reviewed: bool,
-    modifiers: Vec<PrepareOriginalModifier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modifiers: Option<Vec<PrepareOriginalModifier>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_token: Option<String>,
     reason: String,
 }
 #[derive(Deserialize)]
@@ -1268,6 +1273,51 @@ fn prepared_modifiers(account: &billing::Account) -> Result<Vec<Value>> {
         .collect()
 }
 
+fn stored_modifier_request(account: &billing::Account) -> Result<Vec<PrepareOriginalModifier>> {
+    prepared_modifiers(account)?
+        .into_iter()
+        .map(|line| {
+            Ok(PrepareOriginalModifier {
+                index: line["index"]
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .ok_or(Error::Integrity("Invalid stored claim line index"))?,
+                modifiers: serde_json::from_value(line["modifiers"].clone())
+                    .map_err(|_| Error::Integrity("Invalid stored claim modifiers"))?,
+            })
+        })
+        .collect()
+}
+
+fn modifier_review_evidence(before: &[Value], after: &billing::Account) -> Result<Vec<Value>> {
+    let reviewed = deletion_lines(after)?;
+    if before.len() != reviewed.len() {
+        return Err(Error::Integrity("Claim line count changed during review"));
+    }
+    Ok(before
+        .iter()
+        .zip(reviewed)
+        .enumerate()
+        .filter_map(|(index, (before, after))| {
+            let before_modifiers = before["modifiers"]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            let after_modifiers = after["modifiers"].as_str().unwrap_or_default();
+            (before_modifiers != after_modifiers).then(|| {
+                json!({"index":index,"code":before["code"],
+                    "before":before_modifiers,"after":after_modifiers})
+            })
+        })
+        .collect())
+}
+
 fn apply_prepared_modifiers(
     account: &mut billing::Account,
     changes: &[PrepareOriginalModifier],
@@ -1361,6 +1411,38 @@ async fn deletion_mrn_alias_available(
     .await?)
 }
 
+async fn recovery_patient_control(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: Uuid,
+    parent: &Claim,
+) -> Result<(Option<String>, Value)> {
+    let current = deletion_patient_mrn(tx, tenant, parent.patient_id).await?;
+    let usable = match current {
+        Some(value)
+            if deletion_mrn_alias_available(
+                tx,
+                tenant,
+                parent.patient_id,
+                parent.account_id,
+                &value,
+                &[parent.id],
+            )
+            .await? =>
+        {
+            Some(value)
+        }
+        _ => None,
+    };
+    let detail = match usable.as_deref() {
+        Some(value) => json!({"source":"mrn","value":value,"fallback_reason":null}),
+        None => json!({
+            "source":"generated_native","value":null,
+            "fallback_reason":"No unique unused current MRN is available; SunCharts will generate a new claim control number."
+        }),
+    };
+    Ok((usable, detail))
+}
+
 async fn deletion_local_blue_payer(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Actor,
@@ -1397,6 +1479,78 @@ async fn deletion_local_blue_payer(
                 .is_some_and(|home_id| parent.payer_id == home_id),
         }),
     )
+}
+
+fn recovery_route_selection(
+    parent: &Claim,
+    account: &billing::Account,
+    local: Option<&LocalBluePayer>,
+) -> Result<Value> {
+    let home = account
+        .coverage_snapshot
+        .as_ref()
+        .and_then(|coverage| coverage.get("payer"))
+        .ok_or(Error::Invalid("Insurance coverage is required for a claim"))?;
+    let home = json!({"payer_name":home["content"]["name"],
+        "payer_code":home["content"]["payer_code"]});
+    let local_value = local.map(|payer| {
+        json!({"payer_name":payer.content["name"],"payer_code":payer.content["payer_code"]})
+    });
+    let saved_local = parent
+        .snapshot
+        .get("claim_routing")
+        .is_some_and(|routing| !routing.is_null());
+    if saved_local && local_value.is_none() {
+        return Err(Error::Conflict(
+            "The saved local payer route is no longer available; review the connection before preparing a claim",
+        ));
+    }
+    let (effective, selectable, requires_choice) = match (saved_local, local_value.is_some()) {
+        (true, true) => (Some("local_blue"), vec!["home", "local_blue"], false),
+        (false, true) => (None, vec!["home", "local_blue"], true),
+        (false, false) => (Some("home"), vec!["home"], false),
+        (true, false) => unreachable!(),
+    };
+    Ok(json!({
+        "effective":effective,"selectable":selectable,"requires_choice":requires_choice,
+        "home":home,"local_blue":local_value
+    }))
+}
+
+fn reviewed_local_route(selection: &Value, requested: Option<bool>) -> Result<bool> {
+    let selectable = selection["selectable"]
+        .as_array()
+        .ok_or(Error::Integrity("Invalid recovery payer choices"))?;
+    let allowed = |name: &str| selectable.iter().any(|value| value == name);
+    match requested {
+        Some(true) if allowed("local_blue") => Ok(true),
+        Some(false) if allowed("home") => Ok(false),
+        Some(_) => Err(Error::Invalid("The selected payer route is not available")),
+        None if selection["requires_choice"] == false => Ok(selection["effective"] == "local_blue"),
+        None => Err(Error::Invalid(
+            "Choose which recorded payer route should receive this claim",
+        )),
+    }
+}
+
+fn recovery_review_token(
+    parent: &Claim,
+    account: &billing::Account,
+    defaults: &ClaimContent,
+    route_selection: &Value,
+    patient_control: &Value,
+    lines: &[Value],
+) -> Result<String> {
+    hash(&json!({
+        "parent_id":parent.id,"parent_version":parent.version,
+        "account_id":account.id,"account_version":account.version,
+        "account_content":account.content,"coverage":account.coverage_snapshot,
+        "total_cents":account.total_cents,
+        "billing_identity":{"name":defaults.billing_provider_name,"npi":defaults.billing_npi,
+            "address":defaults.billing_address,"tax_id":defaults.tax_id,
+            "tax_id_type":defaults.tax_id_type},
+        "route_selection":route_selection,"patient_control":patient_control,"lines":lines
+    }))
 }
 
 async fn require_prepare_original_access(state: &State, actor: &Actor) -> Result<()> {
@@ -1453,9 +1607,18 @@ async fn read_prepare_original(
     )
     .await?;
     let local = deletion_local_blue_payer(&mut tx, &actor, &parent, &account).await?;
-    let mrn_available = deletion_patient_mrn(&mut tx, actor.tenant_id, parent.patient_id)
-        .await?
-        .is_some();
+    let route_selection = recovery_route_selection(&parent, &account, local.as_ref())?;
+    let (usable_mrn, patient_control) =
+        recovery_patient_control(&mut tx, actor.tenant_id, &parent).await?;
+    let lines = prepared_modifiers(&account)?;
+    let review_token = recovery_review_token(
+        &parent,
+        &account,
+        &defaults,
+        &route_selection,
+        &patient_control,
+        &lines,
+    )?;
     let mut result = json!({
         "claim_version":parent.version,
         "service_date":account.content["service_date"],
@@ -1466,9 +1629,12 @@ async fn read_prepare_original(
         "local_blue_route":local.as_ref().map(|payer| json!({
             "payer_name":payer.content["name"],"payer_code":payer.content["payer_code"]
         })),
-        "lines":prepared_modifiers(&account)?,
+        "route_selection":route_selection,
+        "patient_control":patient_control,
+        "review_token":review_token,
+        "lines":lines,
         "clinic_billing_npi":defaults.billing_npi,
-        "mrn_available":mrn_available,
+        "mrn_available":usable_mrn.is_some(),
     });
     if let Some(existing) = existing {
         result["existing_claim_id"] = json!(existing);
@@ -1553,6 +1719,55 @@ async fn prepare_original(
             "The posted charges, coverage, or service date changed from the deleted original",
         ));
     }
+    if input.reason.trim().is_empty() {
+        return Err(Error::Invalid(
+            "Briefly state what you reviewed before preparing the claim",
+        ));
+    }
+    if !input.route_reviewed {
+        return Err(Error::Invalid(
+            "Review and confirm the displayed claim details",
+        ));
+    }
+    let parent_content: ClaimContent = serde_json::from_value(parent.content.clone())
+        .map_err(|_| Error::Integrity("Invalid deleted claim content"))?;
+    let defaults = crate::visit_billing::claim_defaults(
+        db(&state)?,
+        &actor,
+        parent.patient_id,
+        &account,
+        Some(&parent_content.rendering_npi),
+    )
+    .await?;
+    let local = deletion_local_blue_payer(&mut tx, &actor, &parent, &account).await?;
+    let route_selection = recovery_route_selection(&parent, &account, local.as_ref())?;
+    let use_local_blue = reviewed_local_route(&route_selection, input.use_local_blue)?;
+    let (usable_mrn, patient_control) =
+        recovery_patient_control(&mut tx, actor.tenant_id, &parent).await?;
+    let use_mrn = input.use_mrn.unwrap_or(usable_mrn.is_some());
+    if use_mrn && usable_mrn.is_none() {
+        return Err(Error::Conflict(
+            "The chart does not have one unique unused current medical record number",
+        ));
+    }
+    let baseline_lines = prepared_modifiers(&account)?;
+    let current_review_token = recovery_review_token(
+        &parent,
+        &account,
+        &defaults,
+        &route_selection,
+        &patient_control,
+        &baseline_lines,
+    )?;
+    if input
+        .review_token
+        .as_ref()
+        .is_some_and(|token| token != &current_review_token)
+    {
+        return Err(Error::Conflict(
+            "The payer route, billing identity, account number, or charges changed; reload before preparing the claim",
+        ));
+    }
     if !recovery_service_date_in_coverage(&account, input.service_date) {
         return Err(Error::Invalid(
             "The reviewed service date must be on or before today and within the posted coverage dates",
@@ -1560,40 +1775,14 @@ async fn prepare_original(
     }
     let posted_service_date = account.content["service_date"].clone();
     apply_recovery_service_date(&mut account.content, input.service_date)?;
-    apply_prepared_modifiers(&mut account, &input.modifiers)?;
+    let modifiers = match input.modifiers.as_ref() {
+        Some(modifiers) => modifiers.clone(),
+        None => stored_modifier_request(&account)?,
+    };
+    apply_prepared_modifiers(&mut account, &modifiers)?;
+    let modifier_changes = modifier_review_evidence(&baseline_lines, &account)?;
 
-    let mrn = deletion_patient_mrn(&mut tx, actor.tenant_id, parent.patient_id).await?;
-    if input.use_mrn && mrn.is_none() {
-        return Err(Error::Conflict(
-            "The chart does not have one unambiguous current medical record number",
-        ));
-    }
-    if let Some(mrn) = mrn.as_deref().filter(|_| input.use_mrn) {
-        if !deletion_mrn_alias_available(
-            &mut tx,
-            actor.tenant_id,
-            parent.patient_id,
-            parent.account_id,
-            mrn,
-            &[parent.id],
-        )
-        .await?
-        {
-            return Err(Error::Conflict(
-                "That medical record number already identifies another native claim for this account",
-            ));
-        }
-    }
-    let mut content: ClaimContent = serde_json::from_value(parent.content.clone())
-        .map_err(|_| Error::Integrity("Invalid deleted claim content"))?;
-    let defaults = crate::visit_billing::claim_defaults(
-        db(&state)?,
-        &actor,
-        parent.patient_id,
-        &account,
-        Some(&content.rendering_npi),
-    )
-    .await?;
+    let mut content = parent_content;
     content.billing_provider_name = defaults.billing_provider_name;
     content.billing_npi = defaults.billing_npi;
     content.billing_address = defaults.billing_address;
@@ -1607,24 +1796,13 @@ async fn prepare_original(
             *through_date = input.service_date;
         }
     }
-    content.external_control_number = if input.use_mrn {
-        mrn.clone().unwrap_or_default()
+    content.external_control_number = if use_mrn {
+        usable_mrn.clone().unwrap_or_default()
     } else {
         String::new()
     };
     content.validate()?;
 
-    let local = deletion_local_blue_payer(&mut tx, &actor, &parent, &account).await?;
-    if !input.route_reviewed {
-        return Err(Error::Invalid(
-            "Review and confirm the selected payer route",
-        ));
-    }
-    if local.is_none() && input.use_local_blue {
-        return Err(Error::Invalid(
-            "A reviewed 00200 home-plan to 22099 local Blue route is not available",
-        ));
-    }
     let home = account
         .coverage_snapshot
         .as_ref()
@@ -1632,7 +1810,7 @@ async fn prepare_original(
         .clone();
     let home_payer_id: Uuid = serde_json::from_value(home["id"].clone())
         .map_err(|_| Error::Invalid("Invalid payer snapshot"))?;
-    let (payer_id, route) = match (input.use_local_blue, local) {
+    let (payer_id, route) = match (use_local_blue, local) {
         (true, Some(local)) => (local.id, Some(local.route(&home))),
         (false, _) => (home_payer_id, None),
         (true, None) => {
@@ -1644,12 +1822,14 @@ async fn prepare_original(
     let recovery = json!({
         "original_claim_id":id,
         "original_claim_version":parent.version,
-        "patient_control_number":mrn.filter(|_| input.use_mrn),
+        "patient_control_number":usable_mrn.filter(|_| use_mrn),
         "service_date":input.service_date,
         "posted_service_date":posted_service_date,
         "billing_npi":content.billing_npi,
         "route_reviewed":input.route_reviewed,
-        "local_blue":input.use_local_blue,
+        "local_blue":use_local_blue,
+        "review_token":current_review_token,
+        "modifier_changes":modifier_changes,
     });
     let claim = insert_claim_with_recovery(
         &mut tx,
@@ -4790,7 +4970,10 @@ mod claim_review_tests {
 
 #[cfg(test)]
 mod claimmd_deletion_recovery_tests {
-    use super::{account_differs_only_by_reviewed_corrections, normalized_modifiers};
+    use super::{
+        account_differs_only_by_reviewed_corrections, normalized_modifiers, reviewed_local_route,
+        PrepareOriginalRequest,
+    };
     use crate::billing::Account;
     use serde_json::json;
     use uuid::Uuid;
@@ -4851,5 +5034,34 @@ mod claimmd_deletion_recovery_tests {
         );
         assert!(normalized_modifiers(&["50".into(), "50".into()]).is_err());
         assert!(normalized_modifiers(&["TOO-LONG".into()]).is_err());
+    }
+
+    #[test]
+    fn streamlined_review_defaults_only_when_route_is_unambiguous() {
+        let home = json!({"effective":"home","selectable":["home"],"requires_choice":false});
+        assert!(!reviewed_local_route(&home, None).unwrap());
+        let saved_local = json!({
+            "effective":"local_blue","selectable":["home","local_blue"],"requires_choice":false
+        });
+        assert!(reviewed_local_route(&saved_local, None).unwrap());
+        assert!(!reviewed_local_route(&saved_local, Some(false)).unwrap());
+        let choice =
+            json!({"effective":null,"selectable":["home","local_blue"],"requires_choice":true});
+        assert!(reviewed_local_route(&choice, None).is_err());
+        assert!(!reviewed_local_route(&choice, Some(false)).unwrap());
+        assert!(reviewed_local_route(&choice, Some(true)).unwrap());
+    }
+
+    #[test]
+    fn streamlined_request_keeps_old_overrides_but_does_not_require_checkboxes() {
+        let request: PrepareOriginalRequest = serde_json::from_value(json!({
+            "request_id":Uuid::new_v4(),"service_date":"2026-11-17",
+            "route_reviewed":true,"reason":"Reviewed recorded claim details"
+        }))
+        .unwrap();
+        assert!(request.use_mrn.is_none());
+        assert!(request.use_local_blue.is_none());
+        assert!(request.modifiers.is_none());
+        assert!(request.review_token.is_none());
     }
 }
