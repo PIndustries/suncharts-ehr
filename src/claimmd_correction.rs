@@ -20,6 +20,12 @@ use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+mod deletion;
+pub(crate) use deletion::{
+    read_deletion, reconcile_deletion, reconciled_deleted_original,
+    reconciled_deleted_original_for_successor,
+};
+
 const DRAFT_EVENT: &str = "claimmd_correction_draft";
 const PORTAL_URL: &str = "https://www.claim.md/login/";
 
@@ -66,10 +72,33 @@ pub(crate) async fn sources(
     tenant: Uuid,
     ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Source>> {
+    Ok(held_records(tx, tenant, ids)
+        .await?
+        .into_iter()
+        .filter_map(|row| {
+            let (line, related_lines) = affected_lines(&row.message, &row.lines)?;
+            let source = Source {
+                report_id: row.report_id,
+                submission_id: row.submission_id,
+                external_claim_id: crate::claimmd::claim_receipt_id(&row.external_claim_id)?,
+                message: row.message,
+                line,
+                related_lines,
+            };
+            Some((row.claim_id, source))
+        })
+        .collect())
+}
+
+async fn held_records(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<HeldRecord>> {
     if ids.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(Vec::new());
     }
-    let held = sqlx::query_as::<_, HeldRecord>(
+    Ok(sqlx::query_as::<_, HeldRecord>(
         r#"
         SELECT c.id AS claim_id, r.id AS report_id, s.id AS submission_id,
                r.parse_summary->'claimmd_id' AS external_claim_id,
@@ -130,23 +159,7 @@ pub(crate) async fn sources(
     .bind(CLAIMMD_WARNING_REASON)
     .bind(CLAIMMD_SETTLED_REASON)
     .fetch_all(&mut **tx)
-    .await?;
-
-    Ok(held
-        .into_iter()
-        .filter_map(|row| {
-            let (line, related_lines) = affected_lines(&row.message, &row.lines)?;
-            let source = Source {
-                report_id: row.report_id,
-                submission_id: row.submission_id,
-                external_claim_id: crate::claimmd::claim_receipt_id(&row.external_claim_id)?,
-                message: row.message,
-                line,
-                related_lines,
-            };
-            Some((row.claim_id, source))
-        })
-        .collect())
+    .await?)
 }
 
 fn named_code(after: &str) -> Option<&str> {

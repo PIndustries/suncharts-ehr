@@ -130,6 +130,10 @@ class ChangePlanTest(unittest.TestCase):
         self.assertTrue(plan["migration_smoke"])
         self.assertEqual(plan["rust_tests"], [])
 
+    def test_nested_rust_module_selects_its_integration_target(self):
+        plan = build_plan(["tests/connect_migrate/claimmd_deletion.rs"])
+        self.assertEqual(plan["rust_tests"], ["connect_migrate"])
+
     def test_workflows_keep_fast_and_release_gates_separate(self):
         root = Path(__file__).resolve().parents[1]
         development = (root / ".github/workflows/ci.yml").read_text()

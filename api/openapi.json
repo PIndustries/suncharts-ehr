@@ -7667,6 +7667,477 @@
         }
       }
     },
+    "/api/v1/billing/claims/{id}/claimmd-correction/reconcile-deletion": {
+      "get": {
+        "operationId": "readClaimMdDeletion",
+        "description": "Verify the exact existing submission has a successful Claim.MD deletion and no contradictory payer evidence.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "security": [
+          {
+            "oauth2": [
+              "billing.read"
+            ]
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified result or current draft",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "claim_version",
+                    "report_id",
+                    "submission_id",
+                    "outcome"
+                  ],
+                  "properties": {
+                    "claim_version": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "report_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "submission_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "outcome": {
+                      "enum": [
+                        "deleted",
+                        "not_verified"
+                      ]
+                    },
+                    "archived_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Billing role or policy denied"
+          },
+          "404": {
+            "description": "Tenant-scoped claim not found"
+          },
+          "409": {
+            "description": "Stale claim, conflicting provider evidence, or another active attempt"
+          }
+        }
+      },
+      "post": {
+        "operationId": "reconcileClaimMdDeletion",
+        "description": "Record the confirmed pre-transmission cancellation with the original claim and delivery evidence preserved.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Quoted original claim version."
+          }
+        ],
+        "security": [
+          {
+            "oauth2": [
+              "billing.write"
+            ]
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified result or current draft",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "claim_id",
+                    "claim_version",
+                    "status",
+                    "outcome"
+                  ],
+                  "properties": {
+                    "claim_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "claim_version": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "status": {
+                      "const": "void"
+                    },
+                    "outcome": {
+                      "const": "reconciled"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Billing role or policy denied"
+          },
+          "404": {
+            "description": "Tenant-scoped claim not found"
+          },
+          "409": {
+            "description": "Stale claim, conflicting provider evidence, or another active attempt"
+          },
+          "400": {
+            "description": "Invalid correction details"
+          },
+          "428": {
+            "description": "If-Match required"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "report_id",
+                  "submission_id",
+                  "reason"
+                ],
+                "properties": {
+                  "report_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "submission_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1000
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/billing/claims/{id}/claimmd-correction/prepare-original": {
+      "get": {
+        "operationId": "readClaimMdDeletionRecovery",
+        "description": "Preview available corrections for a linked original after Claim.MD confirmed the earlier claim never went to the payer.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "security": [
+          {
+            "oauth2": [
+              "billing.read"
+            ]
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified result or current draft",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "claim_version",
+                    "service_date",
+                    "lines",
+                    "clinic_billing_npi",
+                    "mrn_available"
+                  ],
+                  "properties": {
+                    "claim_version": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "service_date": {
+                      "type": "string",
+                      "format": "date"
+                    },
+                    "default_route": {
+                      "type": "object",
+                      "properties": {
+                        "payer_name": {
+                          "type": "string"
+                        },
+                        "payer_code": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "local_blue_route": {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "payer_name": {
+                              "type": "string"
+                            },
+                            "payer_code": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "lines": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "index",
+                          "modifiers"
+                        ],
+                        "properties": {
+                          "index": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "code": {
+                            "type": "string"
+                          },
+                          "modifiers": {
+                            "type": "array",
+                            "maxItems": 4,
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "clinic_billing_npi": {
+                      "type": "string"
+                    },
+                    "mrn_available": {
+                      "type": "boolean"
+                    },
+                    "existing_claim_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Billing role or policy denied"
+          },
+          "404": {
+            "description": "Tenant-scoped claim not found"
+          },
+          "409": {
+            "description": "Stale claim, conflicting provider evidence, or another active attempt"
+          }
+        }
+      },
+      "post": {
+        "operationId": "prepareClaimMdDeletionRecovery",
+        "description": "Prepare a linked original draft using reviewed claim details. No claim is transmitted.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Quoted original claim version."
+          }
+        ],
+        "security": [
+          {
+            "oauth2": [
+              "billing.write"
+            ]
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified result or current draft",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "claim_id",
+                    "claim_version",
+                    "status"
+                  ],
+                  "properties": {
+                    "claim_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "claim_version": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "status": {
+                      "const": "draft"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Billing role or policy denied"
+          },
+          "404": {
+            "description": "Tenant-scoped claim not found"
+          },
+          "409": {
+            "description": "Stale claim, conflicting provider evidence, or another active attempt"
+          },
+          "400": {
+            "description": "Invalid correction details"
+          },
+          "428": {
+            "description": "If-Match required"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "request_id",
+                  "service_date",
+                  "use_mrn",
+                  "use_local_blue",
+                  "route_reviewed",
+                  "modifiers",
+                  "reason"
+                ],
+                "properties": {
+                  "request_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "service_date": {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  "use_mrn": {
+                    "type": "boolean"
+                  },
+                  "use_local_blue": {
+                    "type": "boolean"
+                  },
+                  "route_reviewed": {
+                    "const": true
+                  },
+                  "modifiers": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "index",
+                        "modifiers"
+                      ],
+                      "properties": {
+                        "index": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "code": {
+                          "type": "string"
+                        },
+                        "modifiers": {
+                          "type": "array",
+                          "maxItems": 4,
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1000
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/billing/claims/{id}/claimmd-correction": {
       "get": {
         "operationId": "readClaimMdCorrection",

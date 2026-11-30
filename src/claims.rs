@@ -154,6 +154,25 @@ struct NewClaim {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_blue_route_reviewed: Option<bool>,
 }
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PrepareOriginalModifier {
+    index: usize,
+    modifiers: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PrepareOriginalRequest {
+    request_id: Uuid,
+    service_date: NaiveDate,
+    use_mrn: bool,
+    use_local_blue: bool,
+    route_reviewed: bool,
+    modifiers: Vec<PrepareOriginalModifier>,
+    reason: String,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EditClaim {
@@ -820,6 +839,15 @@ pub fn router() -> Router<State> {
                 .put(crate::claimmd_correction::save)
                 .post(crate::claimmd_correction::review),
         )
+        .route(
+            "/api/v1/billing/claims/{id}/claimmd-correction/reconcile-deletion",
+            get(crate::claimmd_correction::read_deletion)
+                .post(crate::claimmd_correction::reconcile_deletion),
+        )
+        .route(
+            "/api/v1/billing/claims/{id}/claimmd-correction/prepare-original",
+            get(read_prepare_original).post(prepare_original),
+        )
         .route("/api/v1/billing/claims/{id}/packet", get(packet))
         .route("/api/v1/billing/claims/{id}/cms1500", get(cms1500))
         .route("/api/v1/billing/claims/{id}/history", get(claim_history))
@@ -952,6 +980,23 @@ async fn claims(
         .collect();
     let mut recoveries =
         crate::visit_billing::canceled_claim_recoveries(&mut tx, &a, &canceled_ids).await?;
+    let deletion_rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT c.id,(SELECT child.id FROM ehr_claims child
+             WHERE child.tenant_id=c.tenant_id AND child.parent_id=c.id
+               AND child.frequency='original' AND child.status='draft'
+             ORDER BY child.created_at,child.id LIMIT 1)
+         FROM ehr_claims c WHERE c.tenant_id=$1 AND c.id=ANY($2) AND c.status='void'
+           AND EXISTS (SELECT 1 FROM claim_revisions r
+             WHERE r.tenant_id=c.tenant_id AND r.claim_id=c.id AND r.evidence->>'event'=$3)",
+    )
+    .bind(a.tenant_id)
+    .bind(&canceled_ids)
+    .bind(CLAIMMD_DELETION_RECONCILED)
+    .fetch_all(&mut *tx)
+    .await?;
+    let deletion_rows = deletion_rows
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
     let mut positions = claim_md_positions(&mut tx, a.tenant_id, &ids).await?;
     let mut handoffs =
         crate::visit_claim_handoff::evidence_for_claims(&mut tx, a.tenant_id, &ids).await?;
@@ -995,6 +1040,12 @@ async fn claims(
         if let Some(id) = row["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
             if let Some(recovery) = recoveries.remove(&id) {
                 row["canceled_claim_recovery"] = json!(recovery);
+            }
+            if let Some(successor) = deletion_rows.get(&id) {
+                row["claimmd_deletion_reconciled"] = json!(true);
+                if let Some(successor) = successor {
+                    row["claimmd_deletion_successor_claim_id"] = json!(successor);
+                }
             }
             if let Some(position) = positions.remove(&id) {
                 row["payer_acceptance_recorded"] = position["payer_acceptance_recorded"].clone();
@@ -1095,6 +1146,538 @@ async fn local_blue_payer(
     } else {
         Ok(None)
     }
+}
+
+const CLAIMMD_DELETION_RECONCILED: &str = "claimmd_untransmitted_deletion_reconciled";
+
+async fn deletion_reconciled_marker(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: Uuid,
+    id: Uuid,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM claim_revisions
+         WHERE tenant_id=$1 AND claim_id=$2 AND evidence->>'event'=$3)",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(CLAIMMD_DELETION_RECONCILED)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+async fn deletion_successor(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: Uuid,
+    parent: Uuid,
+    only_draft: bool,
+) -> Result<Option<Uuid>> {
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM ehr_claims
+         WHERE tenant_id=$1 AND parent_id=$2 AND frequency='original'
+           AND source_history_id IS NULL AND (NOT $3 OR status='draft')
+         ORDER BY created_at,id LIMIT 2",
+    )
+    .bind(tenant)
+    .bind(parent)
+    .bind(only_draft)
+    .fetch_all(&mut **tx)
+    .await?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(*id)),
+        _ => Err(Error::Integrity(
+            "Multiple successors exist for the deleted original",
+        )),
+    }
+}
+
+fn deletion_account_is_current(parent: &Claim, account: &billing::Account) -> bool {
+    let frozen = &parent.snapshot["account"];
+    account.status == "posted"
+        && account.source_history_id.is_none()
+        && account.id == parent.account_id
+        && account.patient_id == parent.patient_id
+        && frozen["content"] == account.content
+        && frozen["coverage_snapshot"] == json!(account.coverage_snapshot)
+        && frozen["total_cents"].as_i64() == Some(account.total_cents)
+}
+
+fn recovery_service_date_in_coverage(account: &billing::Account, date: NaiveDate) -> bool {
+    let Some(coverage) = account.coverage_snapshot.as_ref() else {
+        return false;
+    };
+    let terms = &coverage["coverage"]["content"];
+    let parse_date = |value: &Value| {
+        value
+            .as_str()
+            .and_then(|text| text.parse::<NaiveDate>().ok())
+    };
+    date <= Utc::now().date_naive()
+        && parse_date(&terms["effective_date"]).is_some_and(|start| date >= start)
+        && (terms["end_date"].is_null()
+            || parse_date(&terms["end_date"]).is_some_and(|end| date <= end))
+}
+
+fn deletion_lines(account: &billing::Account) -> Result<&Vec<Value>> {
+    account.content["lines"]
+        .as_array()
+        .filter(|lines| !lines.is_empty())
+        .ok_or(Error::Invalid(
+            "The posted account has no claim charge lines",
+        ))
+}
+
+fn normalized_modifiers(values: &[String]) -> Result<Vec<String>> {
+    let normalized: Vec<_> = values
+        .iter()
+        .map(|value| value.trim().to_ascii_uppercase())
+        .collect();
+    if normalized.len() > 4
+        || normalized.iter().enumerate().any(|(index, value)| {
+            value.len() != 2
+                || !value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                || normalized[..index].contains(value)
+        })
+    {
+        return Err(Error::Invalid(
+            "Enter up to four different two-character modifiers per charge line",
+        ));
+    }
+    Ok(normalized)
+}
+
+fn prepared_modifiers(account: &billing::Account) -> Result<Vec<Value>> {
+    deletion_lines(account)?
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let code = line["code"]
+                .as_str()
+                .filter(|code| !code.trim().is_empty())
+                .ok_or(Error::Invalid("A posted charge line is missing its code"))?;
+            let modifiers = line["modifiers"]
+                .as_str()
+                .unwrap_or_default()
+                .split([',', ' '])
+                .filter(|value| !value.is_empty())
+                .map(str::to_ascii_uppercase)
+                .collect::<Vec<_>>();
+            Ok(json!({"index":index,"code":code,"modifiers":modifiers}))
+        })
+        .collect()
+}
+
+fn apply_prepared_modifiers(
+    account: &mut billing::Account,
+    changes: &[PrepareOriginalModifier],
+) -> Result<()> {
+    let count = deletion_lines(account)?.len();
+    if changes.len() != count {
+        return Err(Error::Invalid("Review modifiers for every charge line"));
+    }
+    let mut normalized = vec![None; count];
+    for change in changes {
+        if change.index >= count || normalized[change.index].is_some() {
+            return Err(Error::Invalid("Each charge line must appear exactly once"));
+        }
+        normalized[change.index] = Some(normalized_modifiers(&change.modifiers)?);
+    }
+    let lines = account.content["lines"]
+        .as_array_mut()
+        .ok_or(Error::Invalid(
+            "The posted account has no claim charge lines",
+        ))?;
+    for (index, modifiers) in normalized.into_iter().enumerate() {
+        lines[index]["modifiers"] = json!(modifiers
+            .ok_or(Error::Invalid("Review modifiers for every charge line"))?
+            .join(","));
+    }
+    Ok(())
+}
+
+fn apply_recovery_service_date(content: &mut Value, service_date: NaiveDate) -> Result<()> {
+    let reviewed_date = json!(service_date);
+    let prior_date = content["service_date"].clone();
+    if reviewed_date == prior_date {
+        return Ok(());
+    }
+    for line in content["lines"].as_array_mut().ok_or(Error::Invalid(
+        "The posted account has no claim charge lines",
+    ))? {
+        for field in ["service_from", "service_to"] {
+            if !line[field].is_null() {
+                if line[field] != prior_date {
+                    return Err(Error::Invalid("A charge has a different service date or range. Review the line dates before preparing the claim."));
+                }
+                line[field] = reviewed_date.clone();
+            }
+        }
+    }
+    content["service_date"] = reviewed_date;
+    Ok(())
+}
+
+async fn deletion_patient_mrn(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: Uuid,
+    patient: Uuid,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT NULLIF(btrim(p.mrn),'') FROM patients p
+         WHERE p.tenant_id=$1 AND p.id=$2
+           AND NOT EXISTS (SELECT 1 FROM patients other
+             WHERE other.tenant_id=p.tenant_id AND other.id<>p.id
+               AND btrim(other.mrn)=btrim(p.mrn))",
+    )
+    .bind(tenant)
+    .bind(patient)
+    .fetch_optional(&mut **tx)
+    .await?
+    .flatten())
+}
+
+async fn deletion_mrn_alias_available(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: Uuid,
+    patient: Uuid,
+    account: Uuid,
+    alias: &str,
+    excluded: &[Uuid],
+) -> Result<bool> {
+    Ok(!sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM ehr_claims
+         WHERE tenant_id=$1 AND patient_id=$2 AND account_id=$3
+           AND source_history_id IS NULL
+           AND content->>'external_control_number'=$4
+           AND id <> ALL($5))",
+    )
+    .bind(tenant)
+    .bind(patient)
+    .bind(account)
+    .bind(alias)
+    .bind(excluded)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+async fn deletion_local_blue_payer(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    parent: &Claim,
+    account: &billing::Account,
+) -> Result<Option<LocalBluePayer>> {
+    let Some(home) = account
+        .coverage_snapshot
+        .as_ref()
+        .and_then(|coverage| coverage.get("payer"))
+    else {
+        return Ok(None);
+    };
+    if home["content"]["payer_code"] != "00200"
+        || account
+            .coverage_snapshot
+            .as_ref()
+            .is_none_or(|coverage| coverage["coverage"]["content"]["priority"] != "primary")
+    {
+        return Ok(None);
+    }
+    let local = local_blue_payer(tx, actor).await?;
+    Ok(
+        local.filter(|payer| match parent.snapshot.get("claim_routing") {
+            Some(route) => {
+                parent.payer_id == payer.id
+                    && route["kind"] == "bluecard_local"
+                    && route["payer_code"] == "22099"
+                    && *route == payer.route(home)
+            }
+            None => home["id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .is_some_and(|home_id| parent.payer_id == home_id),
+        }),
+    )
+}
+
+async fn require_prepare_original_access(state: &State, actor: &Actor) -> Result<()> {
+    actor.scheduling()?;
+    crate::access_policies::require_native(state, actor, "claims", "edit").await
+}
+
+async fn read_prepare_original(
+    actor: Actor,
+    ExtractState(state): ExtractState<State>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>> {
+    require_prepare_original_access(&state, &actor).await?;
+    let mut tx = db(&state)?.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await?;
+    let parent = claim_row(&mut tx, &actor, id).await?;
+    let existing = deletion_successor(&mut tx, actor.tenant_id, id, true).await?;
+    let verified = match existing {
+        Some(successor) => {
+            crate::claimmd_correction::reconciled_deleted_original_for_successor(
+                &mut tx,
+                actor.tenant_id,
+                id,
+                successor,
+            )
+            .await?
+        }
+        None => {
+            crate::claimmd_correction::reconciled_deleted_original(&mut tx, actor.tenant_id, id)
+                .await?
+        }
+    };
+    if !verified || parent.status != "void" || parent.frequency != "original" {
+        return Err(Error::Conflict(
+            "The verified deleted original or its payer evidence changed",
+        ));
+    }
+    let account = account(&mut tx, &actor, parent.account_id, Some(parent.patient_id)).await?;
+    if !deletion_account_is_current(&parent, &account) {
+        return Err(Error::Conflict(
+            "The posted charges, coverage, or service date changed from the deleted original",
+        ));
+    }
+    let parent_content: ClaimContent = serde_json::from_value(parent.content.clone())
+        .map_err(|_| Error::Integrity("Invalid deleted claim content"))?;
+    let defaults = crate::visit_billing::claim_defaults(
+        db(&state)?,
+        &actor,
+        parent.patient_id,
+        &account,
+        Some(&parent_content.rendering_npi),
+    )
+    .await?;
+    let local = deletion_local_blue_payer(&mut tx, &actor, &parent, &account).await?;
+    let mrn_available = deletion_patient_mrn(&mut tx, actor.tenant_id, parent.patient_id)
+        .await?
+        .is_some();
+    let mut result = json!({
+        "claim_version":parent.version,
+        "service_date":account.content["service_date"],
+        "default_route":account.coverage_snapshot.as_ref().map(|coverage| json!({
+            "payer_name":coverage["payer"]["content"]["name"],
+            "payer_code":coverage["payer"]["content"]["payer_code"]
+        })),
+        "local_blue_route":local.as_ref().map(|payer| json!({
+            "payer_name":payer.content["name"],"payer_code":payer.content["payer_code"]
+        })),
+        "lines":prepared_modifiers(&account)?,
+        "clinic_billing_npi":defaults.billing_npi,
+        "mrn_available":mrn_available,
+    });
+    if let Some(existing) = existing {
+        result["existing_claim_id"] = json!(existing);
+    }
+    crate::postgres::audit(&mut tx, &actor, "claim.read", id).await?;
+    tx.commit().await?;
+    Ok(Json(result))
+}
+
+async fn prepare_original(
+    actor: Actor,
+    ExtractState(state): ExtractState<State>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(input): Json<PrepareOriginalRequest>,
+) -> Result<Json<Value>> {
+    require_prepare_original_access(&state, &actor).await?;
+    text(input.reason.trim(), 1000)?;
+    let version = crate::expected(&headers)?;
+    let digest = hash(&(id, &input))?;
+    let mut tx = db(&state)?.begin().await?;
+    billing::tenant_lock(&mut tx, &actor).await?;
+
+    if let Some((claim_id, prior, parent_id)) = sqlx::query_as::<_, (Uuid, String, Option<Uuid>)>(
+        "SELECT id,creation_hash,parent_id FROM ehr_claims WHERE tenant_id=$1 AND request_id=$2",
+    )
+    .bind(actor.tenant_id)
+    .bind(input.request_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        if prior != digest || parent_id != Some(id) {
+            return Err(Error::Conflict(
+                "claim request ID reused with changed recovery details",
+            ));
+        }
+        if !crate::claimmd_correction::reconciled_deleted_original_for_successor(
+            &mut tx,
+            actor.tenant_id,
+            id,
+            claim_id,
+        )
+        .await?
+        {
+            return Err(Error::Conflict(
+                "The deleted original now has conflicting payer evidence",
+            ));
+        }
+        let claim = claim_row(&mut tx, &actor, claim_id).await?;
+        tx.commit().await?;
+        return Ok(Json(json!({
+            "claim_id":claim.id,"claim_version":claim.version,"status":claim.status
+        })));
+    }
+
+    let parent = claim_row(&mut tx, &actor, id).await?;
+    if parent.version != version {
+        return Err(Error::Conflict(
+            "The deleted original changed. Reopen it before preparing the successor",
+        ));
+    }
+    if parent.status != "void"
+        || parent.frequency != "original"
+        || !crate::claimmd_correction::reconciled_deleted_original(&mut tx, actor.tenant_id, id)
+            .await?
+    {
+        return Err(Error::Conflict(
+            "The verified deleted original or its payer evidence changed",
+        ));
+    }
+    if deletion_successor(&mut tx, actor.tenant_id, id, false)
+        .await?
+        .is_some()
+    {
+        return Err(Error::Conflict(
+            "A successor already exists. Reopen that claim instead",
+        ));
+    }
+    let mut account = account(&mut tx, &actor, parent.account_id, Some(parent.patient_id)).await?;
+    if !deletion_account_is_current(&parent, &account) {
+        return Err(Error::Conflict(
+            "The posted charges, coverage, or service date changed from the deleted original",
+        ));
+    }
+    if !recovery_service_date_in_coverage(&account, input.service_date) {
+        return Err(Error::Invalid(
+            "The reviewed service date must be on or before today and within the posted coverage dates",
+        ));
+    }
+    let posted_service_date = account.content["service_date"].clone();
+    apply_recovery_service_date(&mut account.content, input.service_date)?;
+    apply_prepared_modifiers(&mut account, &input.modifiers)?;
+
+    let mrn = deletion_patient_mrn(&mut tx, actor.tenant_id, parent.patient_id).await?;
+    if input.use_mrn && mrn.is_none() {
+        return Err(Error::Conflict(
+            "The chart does not have one unambiguous current medical record number",
+        ));
+    }
+    if let Some(mrn) = mrn.as_deref().filter(|_| input.use_mrn) {
+        if !deletion_mrn_alias_available(
+            &mut tx,
+            actor.tenant_id,
+            parent.patient_id,
+            parent.account_id,
+            mrn,
+            &[parent.id],
+        )
+        .await?
+        {
+            return Err(Error::Conflict(
+                "That medical record number already identifies another native claim for this account",
+            ));
+        }
+    }
+    let mut content: ClaimContent = serde_json::from_value(parent.content.clone())
+        .map_err(|_| Error::Integrity("Invalid deleted claim content"))?;
+    let defaults = crate::visit_billing::claim_defaults(
+        db(&state)?,
+        &actor,
+        parent.patient_id,
+        &account,
+        Some(&content.rendering_npi),
+    )
+    .await?;
+    content.billing_provider_name = defaults.billing_provider_name;
+    content.billing_npi = defaults.billing_npi;
+    content.billing_address = defaults.billing_address;
+    content.tax_id = defaults.tax_id;
+    content.tax_id_type = defaults.tax_id_type;
+    if let Some(through_date) = content.encounter.through_date.as_mut() {
+        if posted_service_date != json!(input.service_date) {
+            if json!(through_date) != posted_service_date {
+                return Err(Error::Invalid("The original claim has a service date range. Review the line dates before preparing the claim."));
+            }
+            *through_date = input.service_date;
+        }
+    }
+    content.external_control_number = if input.use_mrn {
+        mrn.clone().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    content.validate()?;
+
+    let local = deletion_local_blue_payer(&mut tx, &actor, &parent, &account).await?;
+    if !input.route_reviewed {
+        return Err(Error::Invalid(
+            "Review and confirm the selected payer route",
+        ));
+    }
+    if local.is_none() && input.use_local_blue {
+        return Err(Error::Invalid(
+            "A reviewed 00200 home-plan to 22099 local Blue route is not available",
+        ));
+    }
+    let home = account
+        .coverage_snapshot
+        .as_ref()
+        .ok_or(Error::Invalid("Insurance coverage is required for a claim"))?["payer"]
+        .clone();
+    let home_payer_id: Uuid = serde_json::from_value(home["id"].clone())
+        .map_err(|_| Error::Invalid("Invalid payer snapshot"))?;
+    let (payer_id, route) = match (input.use_local_blue, local) {
+        (true, Some(local)) => (local.id, Some(local.route(&home))),
+        (false, _) => (home_payer_id, None),
+        (true, None) => {
+            return Err(Error::Invalid(
+                "A reviewed 00200 home-plan to 22099 local Blue route is not available",
+            ))
+        }
+    };
+    let recovery = json!({
+        "original_claim_id":id,
+        "original_claim_version":parent.version,
+        "patient_control_number":mrn.filter(|_| input.use_mrn),
+        "service_date":input.service_date,
+        "posted_service_date":posted_service_date,
+        "billing_npi":content.billing_npi,
+        "route_reviewed":input.route_reviewed,
+        "local_blue":input.use_local_blue,
+    });
+    let claim = insert_claim_with_recovery(
+        &mut tx,
+        &actor,
+        parent.patient_id,
+        &account,
+        payer_id,
+        &NewClaimRecord {
+            request_id: input.request_id,
+            digest: &digest,
+            frequency: "original",
+            parent_id: Some(id),
+            content: &content,
+            source_history_id: None,
+            coordination: None,
+            tracking: false,
+            reason: input.reason.trim(),
+            automatic: false,
+            copied_canceled_claim: None,
+            claim_routing: route,
+        },
+        Some(recovery),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "claim_id":claim.id,"claim_version":claim.version,"status":"draft"
+    })))
 }
 
 async fn bluecard_return_is_current(
@@ -1278,6 +1861,124 @@ pub(crate) async fn bluecard_send_is_current(
         .is_some_and(|payer| payer.follows_route(&prior, home) && *route == payer.route(home)))
 }
 
+fn account_differs_only_by_reviewed_corrections(
+    snapshot: &Value,
+    account: &billing::Account,
+    service_date: NaiveDate,
+) -> bool {
+    if snapshot["coverage_snapshot"] != json!(account.coverage_snapshot)
+        || snapshot["total_cents"].as_i64() != Some(account.total_cents)
+        || snapshot["content"]["service_date"] != json!(service_date)
+        || !recovery_service_date_in_coverage(account, service_date)
+    {
+        return false;
+    }
+    let mut current = account.content.clone();
+    if apply_recovery_service_date(&mut current, service_date).is_err() {
+        return false;
+    }
+    let mut saved = snapshot["content"].clone();
+    let (Some(saved_lines), Some(current_lines)) = (
+        saved["lines"].as_array_mut(),
+        current["lines"].as_array_mut(),
+    ) else {
+        return false;
+    };
+    if saved_lines.len() != current_lines.len() {
+        return false;
+    }
+    for line in saved_lines.iter_mut().chain(current_lines.iter_mut()) {
+        let Some(line) = line.as_object_mut() else {
+            return false;
+        };
+        line.remove("modifiers");
+    }
+    saved == current
+}
+
+async fn deletion_successor_send_is_current(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &Actor,
+    parent: &Claim,
+    claim: &Claim,
+) -> Result<bool> {
+    if parent.status != "void"
+        || claim.frequency != "original"
+        || claim.parent_id != Some(parent.id)
+        || claim.patient_id != parent.patient_id
+        || claim.account_id != parent.account_id
+        || claim.snapshot["claimmd_deletion_recovery"]["original_claim_id"] != json!(parent.id)
+        || !crate::claimmd_correction::reconciled_deleted_original_for_successor(
+            tx,
+            actor.tenant_id,
+            parent.id,
+            claim.id,
+        )
+        .await?
+    {
+        return Ok(false);
+    }
+    let account = account(tx, actor, claim.account_id, Some(claim.patient_id)).await?;
+    let recovery = &claim.snapshot["claimmd_deletion_recovery"];
+    let Some(service_date) = recovery["service_date"]
+        .as_str()
+        .and_then(|text| text.parse::<NaiveDate>().ok())
+    else {
+        return Ok(false);
+    };
+    if !deletion_account_is_current(parent, &account)
+        || recovery["posted_service_date"] != account.content["service_date"]
+        || recovery["billing_npi"] != claim.content["billing_npi"]
+        || !account_differs_only_by_reviewed_corrections(
+            &claim.snapshot["account"],
+            &account,
+            service_date,
+        )
+    {
+        return Ok(false);
+    }
+    let patient_control = &claim.snapshot["claimmd_deletion_recovery"]["patient_control_number"];
+    if patient_control.is_null() {
+        if !claim.content["external_control_number"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty()
+        {
+            return Ok(false);
+        }
+    } else {
+        let current_mrn = deletion_patient_mrn(tx, actor.tenant_id, claim.patient_id).await?;
+        if current_mrn.as_deref() != patient_control.as_str()
+            || claim.content["external_control_number"] != *patient_control
+            || !deletion_mrn_alias_available(
+                tx,
+                actor.tenant_id,
+                claim.patient_id,
+                claim.account_id,
+                patient_control.as_str().unwrap_or_default(),
+                &[parent.id, claim.id],
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+    }
+    let home = account
+        .coverage_snapshot
+        .as_ref()
+        .and_then(|coverage| coverage.get("payer"))
+        .ok_or(Error::Integrity("Missing recovery payer snapshot"))?;
+    match claim.snapshot.get("claim_routing") {
+        Some(route) => Ok(local_blue_payer(tx, actor).await?.is_some_and(|payer| {
+            home["content"]["payer_code"] == "00200"
+                && claim.payer_id == payer.id
+                && route["payer_code"] == "22099"
+                && *route == payer.route(home)
+        })),
+        None => Ok(home["id"] == json!(claim.payer_id)),
+    }
+}
+
 async fn payer_acceptance_recorded(
     tx: &mut Transaction<'_, Postgres>,
     a: &Actor,
@@ -1299,6 +2000,17 @@ pub(crate) async fn claim_send_block(
     a: &Actor,
     claim: &Claim,
 ) -> Result<Option<&'static str>> {
+    if let Some(parent_id) = claim.parent_id.filter(|_| {
+        claim.frequency == "original"
+            && claim.snapshot["claimmd_deletion_recovery"].is_object()
+            && !claim.snapshot["coordination_of_benefits"].is_object()
+    }) {
+        let parent = claim_row(tx, a, parent_id).await?;
+        return Ok(
+            (!deletion_successor_send_is_current(tx, a, &parent, claim).await?)
+                .then_some(PARENT_RESPONSE_CHANGED),
+        );
+    }
     if claim.snapshot.get("claim_routing").is_some() {
         return Ok((!bluecard_send_is_current(tx, a, claim).await?).then_some(BLUECARD_CHANGED));
     }
@@ -1547,6 +2259,18 @@ pub(crate) async fn insert_claim(
     payer_id: Uuid,
     v: &NewClaimRecord<'_>,
 ) -> Result<Claim> {
+    insert_claim_with_recovery(tx, a, p, b, payer_id, v, None).await
+}
+
+async fn insert_claim_with_recovery(
+    tx: &mut Transaction<'_, Postgres>,
+    a: &Actor,
+    p: Uuid,
+    b: &billing::Account,
+    payer_id: Uuid,
+    v: &NewClaimRecord<'_>,
+    deletion_recovery: Option<Value>,
+) -> Result<Claim> {
     let patient: Value = sqlx::query_scalar(
         "SELECT to_jsonb(p)-'tenant_id' FROM patients p WHERE tenant_id=$1 AND id=$2",
     )
@@ -1584,6 +2308,9 @@ pub(crate) async fn insert_claim(
     if let Some(route) = &v.claim_routing {
         snapshot["claim_routing"] = route.clone();
     }
+    if let Some(recovery) = &deletion_recovery {
+        snapshot["claimmd_deletion_recovery"] = recovery.clone();
+    }
     let payer_control = snapshot["coordination_of_benefits"]["crossover"]["claim"]
         ["payer_control_number"]
         .as_str()
@@ -1601,6 +2328,9 @@ pub(crate) async fn insert_claim(
     }
     if let Some(route) = &v.claim_routing {
         evidence["bluecard_route_review"] = json!({"parent_id":v.parent_id,"home_payer_id":route["home_payer_id"],"outbound_payer_id":payer_id,"outbound_payer_code":route["payer_code"]});
+    }
+    if let Some(recovery) = deletion_recovery {
+        evidence["claimmd_deletion_recovery"] = recovery;
     }
     revision(tx, a, claim, v.reason, evidence).await
 }
@@ -1696,6 +2426,13 @@ async fn claim_detail(
     } else {
         None
     };
+    let claimmd_deletion_reconciled =
+        c.status == "void" && deletion_reconciled_marker(&mut tx, a.tenant_id, id).await?;
+    let claimmd_deletion_successor_claim_id = if claimmd_deletion_reconciled {
+        deletion_successor(&mut tx, a.tenant_id, id, true).await?
+    } else {
+        None
+    };
     let local_blue_route = bluecard_option(&mut tx, &a, &c).await?;
     crate::postgres::audit(&mut tx, &a, "claim.read", id).await?;
     tx.commit().await?;
@@ -1706,6 +2443,8 @@ async fn claim_detail(
     let mut detail = json!({"claim":c,"preflight_issues":issues,"submission_issues":submission_issues,"can_confirm_self_policyholder":can_confirm_self_policyholder,"can_return_to_draft":can_return_to_draft,"transport":transport,"submission_defaults":submission_defaults,"tracking":tracking,
             "resend":{"frequency":(!needs_payer_reference).then_some(frequency),"frequency_code":(!needs_payer_reference).then_some(frequency_code),"payer_control_number":payer_control,"needs_payer_reference":needs_payer_reference},
             "claimmd_position":claimmd_position,
+            "claimmd_deletion_reconciled":claimmd_deletion_reconciled,
+            "claimmd_deletion_successor_claim_id":claimmd_deletion_successor_claim_id,
             "canceled_claim_recovery":canceled_claim_recovery,
             "responses":{"revisions":responses,"feed":feed}});
     if let Some(option) = local_blue_route {
@@ -2741,10 +3480,14 @@ fn render_cms1500_review(c: &Claim) -> Result<String> {
 <div class="row r5"><div class=cell><label>22. RESUBMISSION CODE &nbsp; ORIGINAL REF. NO.</label>{frequency}</div><div class=cell><label>23. PRIOR AUTHORIZATION NUMBER</label>{prior_auth}</div><div class=cell><label>INTERNAL MRN — REVIEW ONLY</label>{mrn}</div></div>
 </section>
 <table aria-label="CMS-1500 service lines"><thead><tr><th>24A. DATE(S) OF SERVICE<br>FROM</th><th>TO</th><th>24B.<br>POS</th><th>24C.<br>EMG</th><th>24D. PROCEDURES, SERVICES, OR SUPPLIES<br>CPT/HCPCS · MODIFIER</th><th>24E.<br>DIAGNOSIS POINTER</th><th>24F.<br>$ CHARGES</th><th>24G.<br>DAYS/UNITS</th><th>24H.<br>EPSDT</th><th>24J. RENDERING<br>PROVIDER ID. #</th></tr></thead><tbody>{line_rows}</tbody></table>
-<section class=bottom><div class=cell><label>25. FEDERAL TAX I.D. NUMBER</label>{tax_id}</div><div class=cell><label>26. PATIENT'S ACCOUNT NO.</label>{control}</div><div class=cell><label>27. ACCEPT ASSIGNMENT?</label>Not recorded</div><div class=cell><label>28. TOTAL CHARGE</label>${total_dollars}.{total_pennies:02}</div><div class=cell><label>29. AMOUNT PAID — PATIENT</label>{patient_paid}</div><div class=cell><label>30. RESERVED FOR NUCC USE</label></div><div class="cell sig" style="grid-column:span 4"><label>31. SIGNATURE OF PHYSICIAN OR SUPPLIER</label>Not recorded</div><div class=cell><label>32. SERVICE FACILITY LOCATION</label>{service_location}</div><div class=cell><label>32a. NPI</label>Not recorded</div><div class=cell style="grid-column:span 4"><label>33. BILLING PROVIDER INFO &amp; PH #</label>{provider}<br>{billing_address}</div><div class=cell><label>33a. NPI</label>{billing_npi}</div><div class=cell><label>33b. OTHER ID #</label></div></section>
+<section class=bottom><div class=cell><label>25. FEDERAL TAX I.D. NUMBER</label>{tax_id}</div><div class=cell><label>26. PATIENT'S ACCOUNT NO.</label>{patient_control}</div><div class=cell><label>27. ACCEPT ASSIGNMENT?</label>Not recorded</div><div class=cell><label>28. TOTAL CHARGE</label>${total_dollars}.{total_pennies:02}</div><div class=cell><label>29. AMOUNT PAID — PATIENT</label>{patient_paid}</div><div class=cell><label>30. RESERVED FOR NUCC USE</label></div><div class="cell sig" style="grid-column:span 4"><label>31. SIGNATURE OF PHYSICIAN OR SUPPLIER</label>Not recorded</div><div class=cell><label>32. SERVICE FACILITY LOCATION</label>{service_location}</div><div class=cell><label>32a. NPI</label>Not recorded</div><div class=cell style="grid-column:span 4"><label>33. BILLING PROVIDER INFO &amp; PH #</label>{provider}<br>{billing_address}</div><div class=cell><label>33a. NPI</label>{billing_npi}</div><div class=cell><label>33b. OTHER ID #</label></div></section>
 <div class=footer><span>Generated from frozen SunCharts claim version {version}. Gross claim ${total_dollars}.{total_pennies:02}; recorded paid {paid_summary}; local open balance {open_balance}. Viewing or printing does not submit or alter the claim. This is not an official paper-submission form. {submission_note}</span><span class=version>{review_label} · CMS-1500 field references</span></div>
 </div></main></body></html>"#,
         control = html_escape(&c.control_number),
+        patient_control = html_escape(crate::x12::claim_patient_control(
+            &c.snapshot,
+            &c.control_number,
+        )),
         member = html_escape(json_text(policy, "member_id")),
         payer = html_escape(json_text(payer, "name")),
         routing_note = if let Some(route) = c.snapshot.get("claim_routing") {
@@ -4042,5 +4785,71 @@ mod claim_review_tests {
             "1980-01-02 · Sex not recorded"
         );
         assert!(!html.contains("<script> name"));
+    }
+}
+
+#[cfg(test)]
+mod claimmd_deletion_recovery_tests {
+    use super::{account_differs_only_by_reviewed_corrections, normalized_modifiers};
+    use crate::billing::Account;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn account() -> Account {
+        Account {
+            diagnosis_snapshot: None,
+            id: Uuid::new_v4(),
+            patient_id: Uuid::new_v4(),
+            content: json!({
+                "service_date":"2026-11-17",
+                "visit_id":Uuid::new_v4(),
+                "place_of_service":"11",
+                "lines":[{"code":"64405","modifiers":["50","XS"],"units":1,"amount_cents":12500}]
+            }),
+            status: "posted".into(),
+            version: 4,
+            total_cents: 12500,
+            coverage_snapshot: Some(
+                json!({"payer":{"id":Uuid::new_v4(),"content":{"payer_code":"00200"}},
+                    "coverage":{"content":{"effective_date":"2026-01-01","end_date":null}}}),
+            ),
+            source_history_id: None,
+        }
+    }
+
+    #[test]
+    fn recovery_accepts_only_reviewed_date_and_modifier_edits_to_the_frozen_account() {
+        let account = account();
+        let mut snapshot = json!({
+            "content":account.content,
+            "coverage_snapshot":account.coverage_snapshot,
+            "total_cents":account.total_cents
+        });
+        let date = "2026-11-18".parse().unwrap();
+        snapshot["content"]["service_date"] = json!(date);
+        snapshot["content"]["lines"][0]["modifiers"] = json!(["50"]);
+        assert!(account_differs_only_by_reviewed_corrections(
+            &snapshot, &account, date
+        ));
+        assert!(!account_differs_only_by_reviewed_corrections(
+            &snapshot,
+            &account,
+            "2026-11-19".parse().unwrap()
+        ));
+
+        snapshot["content"]["place_of_service"] = json!("22");
+        assert!(!account_differs_only_by_reviewed_corrections(
+            &snapshot, &account, date
+        ));
+    }
+
+    #[test]
+    fn recovery_modifier_input_is_bounded_normalized_and_unique() {
+        assert_eq!(
+            normalized_modifiers(&[" 50 ".into(), "xs".into()]).unwrap(),
+            ["50", "XS"]
+        );
+        assert!(normalized_modifiers(&["50".into(), "50".into()]).is_err());
+        assert!(normalized_modifiers(&["TOO-LONG".into()]).is_err());
     }
 }

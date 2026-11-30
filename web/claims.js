@@ -66,6 +66,23 @@ function claimWorklistAttempts(claim){return claimWorklistFamily(claim)?.attempt
 function claimWorklistActive(claim){return claimWorklistFamily(claim)?.active||null;}
 function claimWorklistSuperseded(claim){const active=claimWorklistActive(claim);return Boolean(active&&active.id!==claim.id);}
 
+function claimMdDeletionSource(claim,detail=claim){
+ detail=detail||claim;
+ const correction=(detail?.claimmd_position||claim?.claimmd_position)?.correction;
+ if(claim?.status!=='submitted'||claim.frequency!=='original'||claim.payer_control_number||
+  !claimMdNeedsCorrection(claim,detail)||!correction?.report_id||!correction.submission_id||
+  !Number.isSafeInteger(claim.version)||claim.version<1||!billingWrite()||
+  typeof workspaceResourceAllowed==='function'&&!workspaceResourceAllowed('claims','edit'))return null;
+ return correction;
+}
+const claimMdDeletionConfirmed='Claim.MD confirmed this claim was never transmitted.';
+function claimMdDeletionReconciled(claim,detail=claim){
+ return claim?.status==='void'&&(detail?.claimmd_deletion_reconciled===true||claim.claimmd_deletion_reconciled===true);
+}
+function claimMdCanPrepareOriginal(claim,detail){
+ return claimMdDeletionReconciled(claim,detail)&&billingWrite()&&
+  (typeof workspaceResourceAllowed!=='function'||workspaceResourceAllowed('claims','create'));
+}
 function claimCanceledRecovery(claim,recovery=claim?.canceled_claim_recovery){
  if(claim?.status!=='void'||!recovery?.encounter_id||!recovery.account_id||recovery.claim_id!==claim.id||
   recovery.account_id!==claim.account_id||recovery.encounter_id!==(claim.visit_id||claim.snapshot?.account?.content?.visit_id)||
@@ -76,7 +93,7 @@ function claimCanceledRecovery(claim,recovery=claim?.canceled_claim_recovery){
  return recovery;
 }
 function claimWorkGroup(c){
- if(c.status==='void')return claimCanceledRecovery(c)?'resubmit':'';
+ if(c.status==='void')return (claimMdDeletionReconciled(c)?claimMdCanPrepareOriginal(c):claimCanceledRecovery(c))?'resubmit':'';
  if(c.worklist_remittance?.id)return 'payment';
  if(claimIsCrossover(c))return '';
  if(c.status==='rejected'||c.payer_denied===true||claimMdNeedsCorrection(c,c))return 'fix';
@@ -138,7 +155,8 @@ function claimWorklistAge(c,group,now){
 function claimWorklistAction(c,group){
  const readOnly=typeof billingWrite==='function'&&!billingWrite();
  const action=(label,reason,intent=null)=>({label:readOnly?'View claim':label,reason,intent:readOnly?null:intent});
- if(claimWorklistSuperseded(c))return {label:'View history',reason:c.status==='void'?'Claim canceled':'Earlier attempt',intent:{kind:'history'}};
+ if(claimWorklistSuperseded(c))return {label:'View history',reason:claimMdDeletionReconciled(c)?claimMdDeletionConfirmed:c.status==='void'?'Claim canceled':'Earlier attempt',intent:{kind:'history'}};
+ if(claimMdDeletionReconciled(c))return group==='resubmit'?action('Review & prepare original',claimMdDeletionConfirmed,{kind:'deletion-original'}):action('View claim',claimMdDeletionConfirmed);
  if(group==='resubmit')return {label:'Resubmit claim',reason:'Canceled before sending',recovery:claimCanceledRecovery(c)};
  if(group==='payment')return {label:'Review payment',reason:'Insurer response needs review',remittance:c.worklist_remittance};
  if(group==='fix'&&claimMdNeedsCorrection(c,c)){
@@ -180,7 +198,9 @@ function claimWorklistButton(c,next){
  }
  if(next.recovery)return claimCanceledRecoveryButton(c,next.recovery);
  const attributes=next.intent?` data-claim-intent="${next.intent.kind}"${next.intent.procedure?` data-claim-procedure="${esc(next.intent.procedure)}" data-claim-line="${next.intent.line}"`:''}${next.intent.field?` data-claim-field="${esc(next.intent.field)}"`:''}${next.intent.part?` data-claim-part="${esc(next.intent.part)}"`:''}`:'';
- return `<button type="button" data-claim-open="${esc(c.id)}"${c.status==='void'||next.intent?.kind==='history'?'':' data-claim-visit'}${attributes}>${esc(next.label)}</button>`;
+ const deletion=next.intent?.kind!=='history'&&claimMdDeletionSource(c)?
+  `<button type="button" class="text-button" data-claimmd-deletion-open="${esc(c.id)}">Check Claim.MD deletion</button>`:'';
+ return `<button type="button" data-claim-open="${esc(c.id)}"${c.status==='void'||next.intent?.kind==='history'?'':' data-claim-visit'}${attributes}>${esc(next.label)}</button>${deletion}`;
 }
 function claimWorklistResponseReason(c,group){
  if(group!=='fix')return '';
@@ -213,13 +233,13 @@ const claimWorklistSorts={
 };
 const claimWorklistReasons={
  missing:'Missing claim details',enrollment:'Submitter approval',held:'Clearinghouse hold',returned:'Returned claim',
- denial:'Payer denial',delivery:'Check delivery',response:'Review insurer response',canceled:'Canceled claim',coverage:'Apply insurance'
+ denial:'Payer denial',delivery:'Check delivery',response:'Review insurer response',canceled:'Canceled claim',deletion:'Claim.MD deletion',coverage:'Apply insurance'
 };
 const claimWorklistOwners={billing:'Billing',coding:'Coding',enrollment:'Enrollment',payer:'Payer',clearinghouse:'Claim.MD'};
 function claimWorklistTask(claim,group){
  if(group==='history')return {reason:'',owner:''};
  if(group==='coverage')return {reason:'coverage',owner:'billing'};
- if(group==='resubmit')return {reason:'canceled',owner:'billing'};
+ if(group==='resubmit')return {reason:claimMdDeletionReconciled(claim)?'deletion':'canceled',owner:'billing'};
  if(group==='payment')return {reason:'response',owner:'billing'};
  if(group==='delivery')return {reason:'delivery',owner:'billing'};
  if(group==='wait')return {reason:'',owner:claim.claim_handoff?.outcome==='queued'?'clearinghouse':'payer'};
@@ -323,8 +343,9 @@ function coverageWorklistRows(queue,rows=queue.items){
 }
 function paintClaimWorklistRows(host,markup){
  if(host.claimWorklistMarkup===markup)return;
- const focused=document.activeElement?.closest?.('[data-claim-open],[data-era-open]');
- const selector=focused&&host.contains(focused)?(focused.dataset.claimOpen?'data-claim-open':'data-era-open'):null;
+ const actionAttributes=['data-claim-open','data-era-open','data-claimmd-deletion-open'];
+ const focused=document.activeElement?.closest?.(actionAttributes.map(attribute=>`[${attribute}]`).join(','));
+ const selector=focused&&host.contains(focused)?actionAttributes.find(attribute=>focused.hasAttribute(attribute)):null;
  const selected=selector&&focused.getAttribute(selector);
  host.innerHTML=markup;
  host.claimWorklistMarkup=markup;
@@ -933,6 +954,7 @@ function claimHasPreparedSubmission(detail={}){return (detail.tracking?.submissi
 // clearinghouse holds for correction is named as such in the list and not only once opened.
 function claimStatusLabel(claim,detail={}){
  if(!claimRecordFilters.includes(claim.status))return 'Claim status unavailable';
+ if(claimMdDeletionReconciled(claim,detail))return 'Deleted before transmission';
  if(typeof visitBillingClaimState==='function')return visitBillingClaimState(claim,detail);
  if(claimMdNeedsCorrection(claim,claim))return claimMdCorrectionWord;
  if(claimIsCrossover(claim)&&claim.status==='submitted')return 'Crossover response received';
@@ -962,6 +984,7 @@ function claimMdOnlyAcknowledged(claim,detail={}){
 }
 function claimPlainStatus(claim,detail={}){
  if(!claim)return '';
+ if(claimMdDeletionReconciled(claim,detail))return 'Deleted before transmission';
  if(typeof visitBillingClaimState==='function')return visitBillingClaimState(claim,detail);
  if(claimIsCrossover(claim))return 'Secondary payer answered';
  const status=String(claim.status||'').trim().toLowerCase();
@@ -1021,7 +1044,11 @@ function claimPrimaryActionMarkup(claim,detail={},options={}){
  // A claim file the clearinghouse has already received is out the door whatever the claim row still
  // says, so the next step cannot be to send it again. A file merely prepared is not proof it went.
  const received=claimHasRecordedSubmission(detail);
- if(claim.status==='void'){
+ if(claimMdDeletionReconciled(claim,detail)){
+  words=claimMdDeletionConfirmed;
+  if(claimMdCanPrepareOriginal(claim,detail))button='<button type="button" class="primary" data-claimmd-prepare-original>Review &amp; prepare original</button>';
+ }
+ else if(claim.status==='void'){
   const recovery=claimCanceledRecovery(claim,detail.canceled_claim_recovery);
   words=recovery?'Canceled before sending. Resubmitting opens a new draft from the current posted charges for review.':'This claim was canceled. View its history for prior activity.';
   if(recovery)button=claimCanceledRecoveryButton(claim,recovery,true);
@@ -1070,9 +1097,246 @@ function claimPrimaryActionMarkup(claim,detail={},options={}){
  const download=!claimIsCrossover(claim)&&!['draft','void'].includes(claim.status)?`${claimPacketDownload(claim)}`:'';
  const existing=(detail?.tracking?.submissions||[]).filter(item=>['prepared','delivered'].includes(item.status)&&item.id).at(-1);
  const openFile=existing&&claim.status!=='void'&&!receiptRecovery?`<button type="button" data-claim-existing-submission="${esc(existing.id)}">Open the claim file already prepared</button>`:'';
- const extras=[secondary,correction,openFile].filter(Boolean).join('');
+ const deletion=claimMdDeletionSource(claim,detail)?'<button type="button" data-claimmd-deletion-check>Check Claim.MD deletion</button>':'';
+ const extras=[deletion,secondary,correction,openFile].filter(Boolean).join('');
  const form=options.inDrawer?`<details class="claim-primary-form"><summary>Claim form and files</summary><div>${cms}${download?`<p>${download}</p>`:''}</div></details>`:`<div class="claim-primary-side">${cms}</div>${download?`<p class="claim-primary-download">${download}</p>`:''}`;
  return `<section class="claim-primary${options.inDrawer?' claim-primary-drawer':''}" data-claim-primary aria-label="Next step"><div class="claim-primary-action"><p>${esc(words)}</p>${holdResponse}${button?`<div class="claim-primary-buttons">${button}</div>`:''}${receiptRecovery?'<div data-claim-delivery-recovery></div>':''}${options.connectionNotice||''}</div>${form}${extras?`<div class="claim-primary-extra">${extras}</div>`:''}${claim.parent_id?`<p class="claim-primary-parent"><button type="button" data-claim-open="${claim.parent_id}">Open the claim this one corrects</button></p>`:''}${options.secondaryEvidence||''}</section>`;
+}
+async function openClaimMdDeletionReview(context=claimContextSnapshot()){
+ const claim=claimCurrent;
+ requireClaimContext(context,claim);
+ const source=claimMdDeletionSource(claim,claimDetailCache(claim));
+ if(context.historyOnly||!source)throw new Error('This claim is no longer eligible for a deletion check. Open the current claim to review its activity.');
+ if(document.querySelector('dialog[data-claimmd-deletion-dialog][open]'))return;
+ const panel=document.createElement('div');
+ panel.innerHTML=`<p data-claimmd-deletion-status role="status">Checking what Claim.MD reported…</p>
+ <form data-claimmd-deletion-form hidden>
+ <label>Reason for recording the deletion <textarea name="recovery_reason" maxlength="1000" required></textarea></label>
+ <p class="muted">This closes the current attempt in SunCharts. You can prepare a new original claim for review separately.</p>
+ <div class="actions"><button type="submit" class="primary">Record deletion in SunCharts</button><button type="button" data-sheet-close>Cancel</button></div>
+ </form><div class="actions"><button type="button" data-claimmd-deletion-reload hidden>Reload claim</button></div>`;
+ const dialog=sheetOpen('Check Claim.MD deletion',panel,{label:true});
+ dialog.dataset.claimmdDeletionDialog='';
+ const status=panel.querySelector('[data-claimmd-deletion-status]');
+ const form=panel.querySelector('[data-claimmd-deletion-form]');
+ const reload=panel.querySelector('[data-claimmd-deletion-reload]');
+ const submit=form.querySelector('[type="submit"]');
+ const reason=form.elements.recovery_reason;
+ const path=`${claimsBase}/${encodeURIComponent(claim.id)}/claimmd-correction/reconcile-deletion`;
+ const sameClaim=()=>claimContextCurrent(context)&&context.claim===claim.id&&claimCurrent?.id===claim.id;
+ const current=()=>sameClaim()&&dialog.open&&!dialog.dataset.closing;
+ const changed=()=>!sameClaim()||claimCurrent.version!==claim.version;
+ let saving=false,proof;
+ dialog.canCloseSheet=()=>!saving;
+ function finishCheck(message,{refresh=false}={}){
+  status.textContent=message;
+  form.hidden=true;reload.hidden=!refresh;
+ }
+ async function reloadClaim(){
+  if(!await closeClaimFixDrawer(dialog)||!sameClaim())return;
+  await refreshClaimInContext(claim.id,context,{quiet:true});
+  if(claimCurrent?.id===claim.id)claimWorkspaceHost()?.querySelector?.('[data-claimmd-prepare-original]')?.focus({preventScroll:true});
+ }
+ reload.addEventListener('click',()=>run(reloadClaim));
+ form.addEventListener('submit',event=>{
+  event.preventDefault();
+  if(!current()||saving||form.hidden||!proof)return;
+  const note=reason.value.trim();
+  if(!note){reason.setCustomValidity('Enter a reason for recording the deletion.');reason.reportValidity();return;}
+  if(changed()){
+   finishCheck('The claim changed. Reload it before recording the deletion.',{refresh:true});
+   return;
+  }
+  void (async()=>{
+   saving=true;submit.disabled=true;reason.disabled=true;
+   status.textContent='Recording the deletion in SunCharts…';
+   try{
+    const result=await api(path,'POST',{report_id:proof.report_id,submission_id:proof.submission_id,reason:note},proof.claim_version);
+    if(!current())return;
+    if(result?.claim_id!==claim.id||result.status!=='void'||result.outcome!=='reconciled'||
+     !Number.isSafeInteger(result.claim_version)||result.claim_version<=proof.claim_version){
+     finishCheck('SunCharts could not confirm the local change. Reload the claim before trying again.',{refresh:true});
+     return;
+    }
+    saving=false;
+    finishCheck(claimMdDeletionConfirmed,{refresh:true});
+    notice(claimMdDeletionConfirmed);
+    await reloadClaim();
+   }catch(error){
+    if(current())finishCheck(error.status===403?'Your role cannot record this deletion.':
+     [404,409,412].includes(error.status)?'The claim or its clearinghouse evidence changed. Reload the claim before continuing.':
+     'SunCharts could not confirm the local change. Reload the claim before trying again.',{refresh:true});
+   }finally{saving=false;submit.disabled=false;reason.disabled=false;}
+  })();
+ });
+ reason.addEventListener('input',()=>reason.setCustomValidity(''));
+ try{
+  const observed=await api(path);
+  if(!current())return;
+  if(changed()||observed?.claim_version!==claim.version||
+   observed.report_id!==source.report_id||observed.submission_id!==source.submission_id){
+   finishCheck('The claim changed. Reload it before recording the deletion.',{refresh:true});
+   return;
+  }
+  if(observed.outcome!=='deleted'){
+   finishCheck('Claim.MD has not confirmed that this claim was deleted before transmission. Review the existing claim in Claim.MD.');
+   return;
+  }
+  proof=observed;
+  status.textContent=claimMdDeletionConfirmed;
+  form.hidden=false;
+  reason.focus();
+ }catch(error){
+  if(current())finishCheck(error.status===403?'Your role cannot check this deletion.':
+   [404,409,412].includes(error.status)?'This claim is no longer eligible for a deletion check. Reload it to review its current activity.':
+   'The Claim.MD deletion could not be verified right now.',{refresh:true});
+ }
+}
+function claimMdOriginalModifiers(value){
+ return (Array.isArray(value)?value.join(' '):String(value??'')).toUpperCase().split(/[\s,]+/).filter(Boolean);
+}
+async function openClaimMdOriginalReview(context=claimContextSnapshot()){
+ const claim=claimCurrent;
+ requireClaimContext(context,claim);
+ if(context.historyOnly||!claimMdCanPrepareOriginal(claim,claimDetailCache(claim)))
+  throw new Error('This claim is no longer available to prepare. Open its current activity in the worklist.');
+ if(document.querySelector('dialog[data-claimmd-prepare-dialog][open]'))return;
+ const panel=document.createElement('div');
+ panel.innerHTML='<p role="status">Loading details for a new original claim…</p><button type="button" data-claimmd-prepare-reload hidden>Reload claim</button>';
+ const dialog=sheetOpen('Review & prepare original',panel,{label:true});
+ dialog.dataset.claimmdPrepareDialog='';
+ const status=panel.querySelector('[role="status"]');
+ const reload=panel.querySelector('[data-claimmd-prepare-reload]');
+ const path=`${claimsBase}/${encodeURIComponent(claim.id)}/claimmd-correction/prepare-original`;
+ const sameClaim=()=>claimContextCurrent(context)&&context.claim===claim.id&&claimCurrent?.id===claim.id;
+ const current=()=>sameClaim()&&dialog.open&&!dialog.dataset.closing;
+ let preparing=false;
+ dialog.canCloseSheet=()=>!preparing;
+ reload.addEventListener('click',()=>run(async()=>{
+  if(!await closeClaimFixDrawer(dialog)||!sameClaim())return;
+  await refreshClaimInContext(claim.id,context,{quiet:true});
+ }));
+ async function openDraft(id){
+  if(!await closeClaimFixDrawer(dialog)||!sameClaim())return;
+  const opened=await showClaim(id,{loadActivity:false,quiet:true,preparedFrom:claim});
+  if(!opened)return;
+  notice('Original claim prepared as a draft. Review it before sending.');
+  const heading=claimWorkspaceHost(context)?.querySelector?.('.claim-screen-head h2');
+  if(heading){heading.tabIndex=-1;heading.focus({preventScroll:true});}
+  if(context.drawer)void claimsAutoRefreshLoad().catch(()=>{});
+ }
+ let options;
+ try{options=await api(path);}
+ catch(error){
+  if(current()){
+   reload.hidden=!([404,409,412].includes(error.status));
+   status.textContent=error.status===403?'Your role cannot prepare this claim.':
+    !reload.hidden?'This claim or its posted details changed. Reload the claim before preparing another.':
+    'The draft details could not be loaded. Close this review and try again.';
+  }
+  return;
+ }
+ if(!current())return;
+ if(options?.claim_version!==claim.version||claimCurrent.version!==claim.version){
+  status.textContent='The claim changed. Reload it before preparing another.';
+  reload.hidden=false;
+  return;
+ }
+ if(typeof options.existing_claim_id==='string'&&options.existing_claim_id&&options.existing_claim_id!==claim.id){
+  status.textContent='An original draft already exists for this claim.';
+  const open=document.createElement('button');open.type='button';open.className='primary';open.textContent='Open original draft';
+  open.addEventListener('click',()=>run(()=>openDraft(options.existing_claim_id)));
+  panel.append(open);
+  return;
+ }
+ const lines=options.lines;
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(options.service_date)||!Array.isArray(lines)||!lines.length||
+  lines.some(line=>!Number.isSafeInteger(line?.index)||line.index<0||typeof line.code!=='string')||
+  new Set(lines.map(line=>line.index)).size!==lines.length){
+  status.textContent='SunCharts could not verify the claim details. Reload this claim before continuing.';
+  reload.hidden=false;
+  return;
+ }
+ if(!/^\d{10}$/.test(options.clinic_billing_npi)){
+  status.textContent='Set a clinic billing NPI in Billing organizations before preparing a new original claim.';
+  return;
+ }
+ const payer=options.default_route||claim.snapshot?.account?.coverage_snapshot?.payer?.content;
+ const defaultLabel=[payer?.payer_name||payer?.name,payer?.payer_code].filter(Boolean).join(' · ');
+ const local=options.local_blue_route;
+ const localLabel=local?.payer_name&&local.payer_code?`${local.payer_name} · ${local.payer_code}`:'';
+ status.textContent=claimMdDeletionConfirmed;
+ panel.insertAdjacentHTML('beforeend',`<form data-claimmd-prepare-form>
+  <p>Prepare a new original claim for this encounter. You can review the draft before sending.</p>
+  <dl class="signed-claim-stage-facts"><div><dt>Default destination</dt><dd>${esc(defaultLabel||'See the current claim for its payer')}</dd></div>
+  <div><dt>Clinic billing NPI</dt><dd>${esc(options.clinic_billing_npi)}</dd></div></dl>
+  <div class="form-grid"><label>Service date <input type="date" name="service_date" value="${esc(options.service_date)}" required></label></div>
+  ${localLabel?`<label><input type="checkbox" name="use_local_blue"> Use local Blue route ${esc(localLabel)}</label>`:''}
+  ${options.mrn_available===true?'<label><input type="checkbox" name="use_mrn"> Use the patient MRN as the claim account number</label>':''}
+  <label><input type="checkbox" name="route_reviewed" required> I reviewed the clinic billing NPI and the selected payer route.</label>
+  <fieldset><legend>Procedure modifiers</legend><p class="muted">Use up to four codes per line. Change modifiers only when the signed note and payer requirements support the change.</p>
+  <div class="form-grid">${lines.map(line=>`<label>Line ${line.index+1} · ${esc(line.code)} <input name="modifiers_${line.index}" value="${esc(claimMdOriginalModifiers(line.modifiers).join(' '))}" maxlength="20"></label>`).join('')}</div>
+  <label data-claimmd-confirm-modifiers hidden><input type="checkbox" name="confirm_modifiers"> I verified the modifier changes against the signed documentation and payer requirements.</label></fieldset>
+  <label>Reason for preparing the new original <textarea name="recovery_reason" maxlength="1000" required></textarea></label>
+  <div class="actions"><button type="submit" class="primary">Prepare original draft</button><button type="button" data-sheet-close>Cancel</button></div>
+ </form>`);
+ const form=panel.querySelector('[data-claimmd-prepare-form]'),submit=form.querySelector('[type="submit"]');
+ const attest=form.elements.confirm_modifiers,attestRow=attest.closest('label');
+ const requestId=crypto.randomUUID();
+ const selections=()=>lines.map(line=>({index:line.index,modifiers:claimMdOriginalModifiers(form.elements.namedItem(`modifiers_${line.index}`).value)}));
+ form.addEventListener('input',event=>{
+  if(event.target.name==='use_local_blue')form.elements.route_reviewed.checked=false;
+  if(!event.target.name?.startsWith('modifiers_'))return;
+  const differs=selections().some((row,index)=>row.modifiers.join(' ')!==claimMdOriginalModifiers(lines[index].modifiers).join(' '));
+  attest.checked=false;attest.required=differs;attestRow.hidden=!differs;
+ });
+ form.elements.service_date.focus();
+ form.addEventListener('submit',event=>{
+  event.preventDefault();
+  if(!current()||preparing||submit.disabled)return;
+  if(claimCurrent.version!==claim.version){
+   status.textContent='The claim changed. Reload it before preparing another.';
+   submit.disabled=true;
+   reload.hidden=false;
+   return;
+  }
+  const modifiers=selections(),reason=form.elements.recovery_reason.value.trim();
+  const invalid=modifiers.find(row=>row.modifiers.length>4||new Set(row.modifiers).size!==row.modifiers.length||
+   row.modifiers.some(value=>!(/^[A-Z0-9]{2}$/).test(value)));
+  const changed=modifiers.some((row,index)=>row.modifiers.join(' ')!==claimMdOriginalModifiers(lines[index].modifiers).join(' '));
+  if(!reason||invalid||!form.elements.route_reviewed.checked||changed&&!attest.checked){
+   status.textContent=invalid?'Enter up to four different two-character modifiers per line.':
+    !reason?'Enter a reason for preparing the new original.':'Confirm the routing and any modifier changes before preparing the draft.';
+   return;
+  }
+  const body={request_id:requestId,service_date:form.elements.service_date.value,
+   use_mrn:form.elements.use_mrn?.checked===true,use_local_blue:form.elements.use_local_blue?.checked===true,
+   route_reviewed:true,modifiers,reason};
+  void (async()=>{
+   preparing=true;submit.disabled=true;const unlock=lockClaimForm(form);
+   status.textContent='Preparing the original draft…';
+   try{
+    const result=await api(path,'POST',body,options.claim_version);
+    if(!current())return;
+    if(typeof result?.claim_id!=='string'||!result.claim_id||result.claim_id===claim.id||
+     result.status!=='draft'||!Number.isSafeInteger(result.claim_version)||result.claim_version<1){
+     status.textContent='SunCharts could not confirm the draft. Reload the claim before trying again.';
+     reload.hidden=false;
+     return;
+    }
+    preparing=false;
+    await openDraft(result.claim_id);
+   }catch(error){
+    if(current()){
+     reload.hidden=error.status===400||error.status===403;
+     status.textContent=error.status===403?'Your role cannot prepare this claim.':
+      [404,409,412].includes(error.status)?'The claim or its posted details changed. Reload the claim before trying again.':
+      error.status===400?'Check the claim details and try again.':'SunCharts could not confirm the draft. Reload the claim before trying again.';
+     if(error.status===400)submit.disabled=false;
+    }else if(sameClaim()&&!error.signedOut)notice(error.message,true);
+   }finally{preparing=false;unlock();}
+  })();
+ });
 }
 async function openClaimDeliveryRecovery(context){
  const claim=claimCurrent,detail=claimDetailCache(claim),scope=claimWorkspaceHost(context);
@@ -1518,7 +1782,7 @@ function claimScreenMarkup(claim,detail,history){
  const problemMarkup=approval?claimSubmitterApprovalMarkup(approval,claim,report,blueOptions.length>0):report?claimProblemBoxMarkup(report,claimResponseWords(detail),claim.id,blueOptions.length>0):'';
  return `<section class="billing-account-detail">${claimScreenHeadMarkup(claim,account,patient,detail)}
  ${claimCoverageAndRouteMarkup(claim)}
- ${readOnly?`<p class="mapping-notice">Earlier attempt · review only</p>${active&&active.id!==claim.id?`<button type="button" class="primary" data-claim-open="${esc(active.id)}">View current attempt</button>`:''}`:routeBlocked&&!approval?`<section class="mapping-notice"><h3>BlueCard follow-up needs review</h3>${claimRawResponseMarkup(detail)}</section>`:problemMarkup}
+ ${readOnly?`<p class="mapping-notice">${claimMdDeletionReconciled(claim,detail)?claimMdDeletionConfirmed:'Earlier attempt · review only'}</p>${active&&active.id!==claim.id?`<button type="button" class="primary" data-claim-open="${esc(active.id)}">View current attempt</button>`:''}`:routeBlocked&&!approval?`<section class="mapping-notice"><h3>BlueCard follow-up needs review</h3>${claimRawResponseMarkup(detail)}</section>`:problemMarkup}
  ${inDrawer?fixes:''}
  ${readOnly?'':claimPrimaryActionMarkup(claim,detail,{connectionNotice:claimConnectionNotice(claim,detail),secondaryEvidence:sections.secondaryEvidence,recordOutside,inDrawer,issues})}
  ${!readOnly&&claimIsCrossover(claim)?'<p class="muted">Nothing is sent or downloaded for a crossover claim. The secondary payment stays with the original visit.</p>':''}
@@ -1529,12 +1793,15 @@ function claimScreenMarkup(claim,detail,history){
  ${inVisit||readOnly?'':`<div class="actions"><button type="button" data-claim-account="${esc(claim.account_id)}" data-patient="${esc(claim.patient_id)}">${claimLinkedVisit(claim)?'Open encounter':'Open patient billing'}</button>${editClaim}</div>`}
  <div id="claim-editor"></div></section>`;
 }
-async function showClaim(id,{historyOnly=false,loadActivity=true,quiet=false}={}){
+async function showClaim(id,{historyOnly=false,loadActivity=true,quiet=false,preparedFrom=null}={}){
  const context=claimContextSnapshot(),identity=typeof me==='undefined'?undefined:me;
  const request={kind:'claim',id};context.detailRequest=request;
  const current=()=>context.detailRequest===request&&claimContextCurrent(context)&&identity===(typeof me==='undefined'?undefined:me);
  const [d,h]=await Promise.all([api(`${claimsBase}/${id}`),api(`${claimsBase}/${id}/history`)]);if(!current())return;
  if(d.claim?.id!==id)throw new Error('The claim response does not match the selected claim.');
+ if(preparedFrom&&(d.claim.parent_id!==preparedFrom.id||d.claim.patient_id!==preparedFrom.patient_id||
+  d.claim.account_id!==preparedFrom.account_id||d.claim.frequency!=='original'||d.claim.status!=='draft'))
+  throw new Error('The new original draft could not be verified. Reload the claim worklist before continuing.');
  requireClaimContext(context,d.claim);claimCurrent=d.claim;context.claim=d.claim.id;
  const active=typeof claimWorklistActive==='function'&&context.kind==='worklist'?claimWorklistActive(d.claim):null;
  context.historyOnly=historyOnly||!!(active&&active.id!==id);
@@ -1618,12 +1885,14 @@ async function openWorklistClaim(id,intent={},launcher){
  if(quickFix?.claimInlineNeedsSave?.()&&!await quickFix.claimInlineSave())return;
  context.heldEditor=null;
  captureClaimDraft();
- const direct=['send','missing','correction','delivery'].includes(intent.kind);
+ const direct=['send','missing','correction','delivery','deletion','deletion-original'].includes(intent.kind);
  const detail=await showClaim(id,{historyOnly:intent.kind==='history',loadActivity:!direct});
  if(!detail||!claimContextCurrent(context)||context.claim!==id)return;
  syncClaimWorklistDrawer(context);
  if(context.historyOnly)return;
  if(intent.kind==='delivery')await openClaimDeliveryRecovery(context);
+ if(intent.kind==='deletion')await openClaimMdDeletionReview(context);
+ if(intent.kind==='deletion-original')await openClaimMdOriginalReview(context);
  if(intent.kind==='correction')await openWorklistHeldFix(context,{index:intent.line,code:intent.procedure});
  if(intent.kind==='send'&&billingWrite()&&!context.drawerHost.querySelector('#claim-quick-fix'))await openClaimMdSubmissionReview(id,{releaseDraft:true,expectedVersion:detail.claim.version});
  if(intent.kind==='missing'&&billingWrite()){
@@ -1919,6 +2188,7 @@ document.addEventListener('click',e=>{const chip=e.target.closest?.('#claims-too
   else{
    await showClaim(b.dataset.claimOpen,{historyOnly:intent?.kind==='history'});
    if(intent?.kind==='delivery'&&claimCurrent?.id===b.dataset.claimOpen)await openClaimDeliveryRecovery(context);
+   if(intent?.kind==='deletion-original'&&claimCurrent?.id===b.dataset.claimOpen)await openClaimMdOriginalReview(context);
   }
   return;
  }
@@ -2029,6 +2299,7 @@ function claimWorklistIntent(dataset){
  if(dataset.claimIntent==='correction')return {kind:'correction',procedure:dataset.claimProcedure,line:Number(dataset.claimLine)};
  if(dataset.claimIntent==='missing')return {kind:'missing',field:dataset.claimField,part:dataset.claimPart};
  if(dataset.claimIntent==='delivery')return {kind:'delivery'};
+ if(dataset.claimIntent==='deletion-original')return {kind:'deletion-original'};
  if(dataset.claimIntent==='resubmit')return {kind:'resubmit',version:Number(dataset.canceledClaimVersion),accountVersion:Number(dataset.canceledAccountVersion)};
 }
 async function openCoverageWorklistAccount(accountId){
@@ -2268,6 +2539,12 @@ function claimInlineFormCurrent(form,context){return claimContextCurrent(context
 document.addEventListener('click',event=>{
  const delivery=event.target.closest?.('[data-claim-delivery-open]');
  if(delivery){event.preventDefault();run(()=>openClaimDeliveryRecovery(claimContextSnapshot()));return;}
+ const deletion=event.target.closest?.('[data-claimmd-deletion-check]');
+ if(deletion){event.preventDefault();run(()=>openClaimMdDeletionReview());return;}
+ const deletionRow=event.target.closest?.('[data-claimmd-deletion-open]');
+ if(deletionRow){event.preventDefault();run(()=>openWorklistClaim(deletionRow.dataset.claimmdDeletionOpen,{kind:'deletion'},deletionRow));return;}
+ const prepare=event.target.closest?.('[data-claimmd-prepare-original]');
+ if(prepare){event.preventDefault();run(()=>openClaimMdOriginalReview());return;}
  const record=event.target.closest?.('[data-claim-missing] :is([data-claim-insurance],[data-claim-patient])');
  if(record){
   event.preventDefault();run(async()=>{

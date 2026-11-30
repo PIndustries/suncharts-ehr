@@ -305,7 +305,10 @@ fn action(method: &Method, path: &str) -> Option<Action> {
             if path == "/api/v1/billing/delivery/jobs/{}/claimmd-receipt/check" {
                 return Some(Action::View);
             }
-            if path.starts_with("/api/v1/billing/claims/") && path.ends_with("/claimmd-correction")
+            if path.starts_with("/api/v1/billing/claims/")
+                && (path.ends_with("/claimmd-correction")
+                    || path.ends_with("/claimmd-correction/reconcile-deletion")
+                    || path.ends_with("/claimmd-correction/prepare-original"))
             {
                 return Some(Action::Edit);
             }
@@ -1126,6 +1129,17 @@ mod tests {
         assert!(known_route(&Method::POST, cancel));
         assert_eq!(action(&Method::POST, cancel), Some(Action::Edit));
         assert_eq!(resources(cancel), Some(vec!["scheduling"]));
+    }
+    #[test]
+    fn claimmd_deletion_recovery_requires_claim_edit_access() {
+        for path in [
+            "/api/v1/billing/claims/{}/claimmd-correction/reconcile-deletion",
+            "/api/v1/billing/claims/{}/claimmd-correction/prepare-original",
+        ] {
+            assert!(known_route(&Method::POST, path));
+            assert_eq!(action(&Method::POST, path), Some(Action::Edit));
+            assert_eq!(resources(path), Some(vec!["claims"]));
+        }
     }
     #[test]
     fn diagnosis_suggestions_follow_clinical_permissions() {

@@ -8,6 +8,16 @@ use crate::{
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+/// A recovery can use the chart MRN in Box 26 while retaining the original
+/// system of unique claim identifiers for receipt and response matching.
+pub(crate) fn claim_patient_control<'a>(snapshot: &'a Value, control: &'a str) -> &'a str {
+    snapshot["claimmd_deletion_recovery"]["patient_control_number"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(control)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PartnerContent {
@@ -383,11 +393,13 @@ pub(crate) fn generate(
             "self subscriber must match patient name, birth date and sex",
         ));
     }
+    let patient_control = claim_patient_control(&c.snapshot, &c.control_number);
     for (v, min, max, label) in [
-        (&content.billing_npi, 10, 10, "billing_npi"),
-        (&content.rendering_npi, 10, 10, "rendering_npi"),
-        (&content.tax_id, 9, 9, "tax_id"),
-        (&c.control_number, 1, 38, "control_number"),
+        (content.billing_npi.as_str(), 10, 10, "billing_npi"),
+        (content.rendering_npi.as_str(), 10, 10, "rendering_npi"),
+        (content.tax_id.as_str(), 9, 9, "tax_id"),
+        (c.control_number.as_str(), 1, 38, "control_number"),
+        (patient_control, 1, 38, "control_number"),
     ] {
         element(v, min, max, label)?;
     }
@@ -557,7 +569,7 @@ pub(crate) fn generate(
         .ok_or(Error::Invalid("missing charge total"))?;
     st.push(seg(&[
         "CLM",
-        &c.control_number,
+        patient_control,
         &decimal(total),
         "",
         "",
@@ -599,6 +611,9 @@ pub(crate) fn generate(
             "F8",
             &element(parent_control.unwrap_or(""), 1, 50, "parent_control")?,
         ]));
+    }
+    if patient_control != c.control_number {
+        st.push(seg(&["REF", "D9", &c.control_number]));
     }
     if !enc.additional_claim_info.is_empty() {
         st.push(seg(&["NTE", "ADD", &enc.additional_claim_info]));
