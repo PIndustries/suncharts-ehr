@@ -355,8 +355,16 @@ fn claimmd_identity_matches(evidence: &Value, frozen: &Value) -> bool {
     let Some(cents) = account["total_cents"].as_i64().filter(|v| *v > 0) else {
         return false;
     };
-    (nonempty_equal(control, &frozen["control_number"])
-        || nonempty_equal(control, &content["external_control_number"]))
+    let claim_control = frozen["control_number"].as_str().unwrap_or_default();
+    let patient_control = crate::x12::claim_patient_control(&frozen["snapshot"], claim_control);
+    let matches_control = if patient_control != claim_control {
+        control.as_str().map(str::trim) == Some(patient_control)
+            && nonempty_equal(&evidence["remote_claimid"], &frozen["control_number"])
+    } else {
+        nonempty_equal(control, &frozen["control_number"])
+            || nonempty_equal(control, &content["external_control_number"])
+    };
+    matches_control
         && nonempty_equal(&evidence["bill_npi"], &content["billing_npi"])
         && nonempty_equal(&evidence["bill_taxid"], &content["tax_id"])
         && nonempty_equal(
@@ -465,10 +473,14 @@ pub(crate) async fn claimmd_receipt_evidence(
     let mut reports = Vec::new();
     let mut claim_id = None;
     for (id, evidence, linked, current_attempt) in rows {
-        // The native upload sends the attempt's own control number in `pcn`.
-        // An imported external alias cannot identify an ambiguous native send.
-        if evidence["pcn"].as_str().map(str::trim)
-            != out.claim_snapshot["control_number"].as_str().map(str::trim)
+        // Only the actual outbound PCN can resolve this attempt. A reviewed MRN
+        // additionally requires the unique remote claim identifier.
+        let control = out.claim_snapshot["control_number"]
+            .as_str()
+            .unwrap_or_default();
+        let patient_control =
+            crate::x12::claim_patient_control(&out.claim_snapshot["snapshot"], control);
+        if evidence["pcn"].as_str().map(str::trim) != Some(patient_control.trim())
             || !claimmd_identity_matches(&evidence, &out.claim_snapshot)
         {
             continue;
@@ -799,7 +811,7 @@ async fn control_number_candidates(
     key: &str,
     evidence: &Value,
 ) -> Result<Vec<(Uuid, Value)>> {
-    let controls: Vec<&str> = ["pcn", "claimid"]
+    let controls: Vec<&str> = ["pcn", "claimid", "remote_claimid"]
         .iter()
         .filter_map(|field| evidence[*field].as_str())
         .map(str::trim)
@@ -1516,9 +1528,15 @@ async fn link_status(
         account["total_cents"].as_i64().unwrap_or(0) / 100,
         account["total_cents"].as_i64().unwrap_or(0) % 100
     );
-    if (control != c.control_number
-        && (content.external_control_number.is_empty()
-            || control != content.external_control_number))
+    let patient_control = crate::x12::claim_patient_control(&c.snapshot, &c.control_number);
+    let matches_control = if patient_control != c.control_number {
+        control == patient_control && evidence["remote_claimid"] == c.control_number
+    } else {
+        control == c.control_number
+            || (!content.external_control_number.is_empty()
+                && control == content.external_control_number)
+    };
+    if !matches_control
         || evidence["bill_npi"] != content.billing_npi
         || evidence["bill_taxid"] != content.tax_id
         || evidence["ins_number"]

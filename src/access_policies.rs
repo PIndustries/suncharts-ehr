@@ -305,7 +305,9 @@ fn action(method: &Method, path: &str) -> Option<Action> {
             if path == "/api/v1/billing/delivery/jobs/{}/claimmd-receipt/check" {
                 return Some(Action::View);
             }
-            if path.starts_with("/api/v1/billing/claims/") && path.ends_with("/claimmd-correction")
+            if path.starts_with("/api/v1/billing/claims/")
+                && (path.ends_with("/claimmd-correction")
+                    || path.ends_with("/claimmd-correction/reconcile-deletion"))
             {
                 return Some(Action::Edit);
             }

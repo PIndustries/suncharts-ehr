@@ -560,9 +560,8 @@ async fn archive(
             ));
         }
         return match status.as_str() {
-            "completed" => Ok(Json(
-                json!({"status":"completed","response":response,"replayed":true}),
-            )),
+            "completed" => Ok(Json(json!({"status":"completed",
+                "response":response.as_ref().map(archive_provider_result),"replayed":true}))),
             _ => Err(Error::Conflict(
                 "prior Claim.MD archive outcome requires review before retry",
             )),
@@ -588,17 +587,31 @@ async fn archive(
         return Err(Error::Invalid("Claim.MD archive response is empty"));
     }
     let mut tx = db(&state)?.begin().await?;
+    crate::billing::tenant_lock(&mut tx, &actor).await?;
     for row in &results {
         bounded(row)?;
         let remote = identifier(&row["claimid"], "Claim.MD archive claim ID is invalid")?;
         sqlx::query("INSERT INTO claimmd_operation_records(tenant_id,setting_id,kind,remote_id,claimmd_id,content,actor_id,reason) VALUES($1,$2,'archive',$3,$3,$4,$5,$6) ON CONFLICT DO NOTHING").bind(actor.tenant_id).bind(setting).bind(remote).bind(row).bind(actor.sub).bind(input.reason.trim()).execute(&mut *tx).await?;
     }
-    sqlx::query("UPDATE claimmd_external_requests SET status='completed',response=$3,updated_at=clock_timestamp() WHERE tenant_id=$1 AND request_id=$2 AND status='pending'").bind(actor.tenant_id).bind(input.request_id).bind(&response).execute(&mut *tx).await?;
+    // The provider payload is nested so it cannot supply the local connection binding.
+    // Legacy completions always have a top-level result and remain readable.
+    let response_record = json!({"archive_provider_result":response,
+        "archive_execution":{"route_key":route.key,"binding_hash":crate::retrieval::binding(&route)}});
+    sqlx::query("UPDATE claimmd_external_requests SET status='completed',response=$3,updated_at=clock_timestamp() WHERE tenant_id=$1 AND request_id=$2 AND status='pending'").bind(actor.tenant_id).bind(input.request_id).bind(response_record).execute(&mut *tx).await?;
     crate::postgres::audit(&mut tx, &actor, "claimmd.claims_archived", input.request_id).await?;
     tx.commit().await?;
     Ok(Json(
         json!({"status":"completed","response":response,"replayed":false}),
     ))
+}
+
+pub(crate) fn archive_provider_result(record: &Value) -> &Value {
+    if record.get("result").is_none() {
+        if let Some(result) = record.get("archive_provider_result") {
+            return result;
+        }
+    }
+    record
 }
 
 async fn list(

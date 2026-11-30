@@ -179,6 +179,7 @@ fn professional_json(out: &Submission) -> Result<Value> {
         required(content, "billing_provider_name")?,
         "billing_provider_name",
     )?;
+    let control = required(claim, "control_number")?;
     for (key, value) in [
         ("accept_assign", "Y"),
         ("auto_accident", "N"),
@@ -189,8 +190,8 @@ fn professional_json(out: &Submission) -> Result<Value> {
         ("bill_taxid", required(content, "tax_id")?),
         ("bill_taxid_type", bill_taxid_type),
         ("payerid", required(payer, "payer_code")?),
-        ("pcn", required(claim, "control_number")?),
-        ("remote_claimid", required(claim, "control_number")?),
+        ("pcn", crate::x12::claim_patient_control(snapshot, control)),
+        ("remote_claimid", control),
         ("pat_name_f", required(patient, "given_name")?),
         ("pat_name_l", required(patient, "family_name")?),
         ("pat_dob", required(patient, "birth_date")?),
@@ -511,8 +512,12 @@ fn upload_receipt(v: &Value, out: &Submission) -> Result<Option<String>> {
             "Claim.MD receipt must identify exactly the submitted claim",
         ))?;
     let c = &claims[0];
-    if c["pcn"] != out.claim_snapshot["control_number"]
+    let control = required(&out.claim_snapshot, "control_number")?;
+    let patient_control =
+        crate::x12::claim_patient_control(&out.claim_snapshot["snapshot"], control);
+    if c["pcn"] != patient_control
         || c["bill_npi"] != out.claim_snapshot["content"]["billing_npi"]
+        || (patient_control != control && c["remote_claimid"] != control)
     {
         return Ok(None);
     }
@@ -616,6 +621,7 @@ async fn page_request(r: &Route, cursor: &str, claim_id: Option<&str>) -> Result
             for key in [
                 "claimid",
                 "claimmd_id",
+                "remote_claimid",
                 "pcn",
                 "bill_npi",
                 "bill_taxid",
@@ -897,6 +903,25 @@ mod tests {
         assert_eq!(claim["charge"][0]["mod1"], "25");
         assert_eq!(claim["charge"][0]["mod2"], "95");
         assert!(value.get("AccountKey").is_none());
+    }
+
+    #[test]
+    fn verified_deletion_recovery_keeps_unique_receipt_id_with_mrn_in_box_26() {
+        let mut out = submission();
+        out.claim_snapshot["snapshot"]["claimmd_deletion_recovery"] =
+            json!({"patient_control_number":"SYN-MRN"});
+        let value = professional_json(&out).unwrap();
+        assert_eq!(value["claim"][0]["pcn"], "SYN-MRN");
+        assert_eq!(value["claim"][0]["remote_claimid"], "SYN-CONTROL");
+
+        let mut receipt = json!({"claim":[{"pcn":"SYN-MRN","remote_claimid":"SYN-CONTROL",
+            "bill_npi":"1234567893","claimmd_id":"12345"}]});
+        assert_eq!(
+            upload_receipt(&receipt, &out).unwrap().as_deref(),
+            Some("claimmd-claim:12345")
+        );
+        receipt["claim"][0]["remote_claimid"] = json!("SYN-DIFFERENT-CLAIM");
+        assert!(upload_receipt(&receipt, &out).unwrap().is_none());
     }
 
     #[test]
